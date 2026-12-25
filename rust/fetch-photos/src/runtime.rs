@@ -336,6 +336,7 @@ impl Executor {
                 Cmd::Info { op, handles } => self.info(op, handles),
                 Cmd::Thumb { op, handle } => self.thumb(op, handle),
                 Cmd::Read { op, entry } => self.read(op, &entry),
+                Cmd::Delete { op, handle } => self.delete(op, handle),
                 Cmd::After { .. } | Cmd::PersistSaved { .. } | Cmd::Print { .. } | Cmd::CancelPrint => {}
             }
             self.drain_camera_log();
@@ -368,8 +369,9 @@ impl Executor {
                 match Camera::open(&opts) {
                     Ok(cam) => {
                         let model = cam.model();
+                        let can_delete = cam.can_delete();
                         self.camera = Some(cam);
-                        self.send(Msg::Opened { op, host, model });
+                        self.send(Msg::Opened { op, host, model, can_delete });
                         return;
                     }
                     Err(e) => {
@@ -459,6 +461,36 @@ impl Executor {
                     self.close();
                 }
                 self.send(Msg::ThumbFailed { op, handle, error: e.to_string(), link_lost });
+            }
+        }
+    }
+
+    fn delete(&mut self, op: u64, handle: u32) {
+        use crate::ptp::rc;
+        let Some(cam) = self.camera.as_mut() else {
+            return self.send(Msg::DeleteFailed { op, handle, error: "沒有連線".into(), link_lost: true, refused_all: false });
+        };
+        match cam.delete(handle) {
+            Ok(()) => {
+                guard(&self.thumbs).remove(&handle);
+                self.send(Msg::Deleted { op, handle });
+            }
+            Err(Error::Response { code, .. }) => {
+                let refused_all = matches!(code, rc::OPERATION_NOT_SUPPORTED | rc::ACCESS_DENIED | rc::STORE_READ_ONLY);
+                let why = match code {
+                    rc::OBJECT_WRITE_PROTECTED => "檔案有保護".to_string(),
+                    rc::OPERATION_NOT_SUPPORTED => "相機不支援刪除".to_string(),
+                    rc::ACCESS_DENIED | rc::STORE_READ_ONLY => "相機不允許刪除".to_string(),
+                    c => format!("相機拒絕（0x{c:04X}）"),
+                };
+                self.send(Msg::DeleteFailed { op, handle, error: why, link_lost: false, refused_all });
+            }
+            Err(e) => {
+                let link_lost = matches!(e, Error::Io(_));
+                if link_lost {
+                    self.close();
+                }
+                self.send(Msg::DeleteFailed { op, handle, error: e.to_string(), link_lost, refused_all: false });
             }
         }
     }

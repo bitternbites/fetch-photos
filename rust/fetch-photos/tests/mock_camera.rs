@@ -23,7 +23,7 @@ fn device_info() -> Vec<u8> {
         vendor_extension_id: 0x11,
         vendor_extension_version: 100,
         vendor_extension_desc: PtpString::new("Sony PTP Extensions"),
-        operations: U16Array::new(&[0x1001, 0x1002, 0x1004, 0x1007, 0x1008, 0x1009, 0x100A, 0x101B, 0x9201, 0x9202, 0x9210, 0x9212, 0x9219]),
+        operations: U16Array::new(&[0x1001, 0x1002, 0x1004, 0x1007, 0x1008, 0x1009, 0x100A, 0x100B, 0x101B, 0x9201, 0x9202, 0x9210, 0x9212, 0x9219]),
         image_formats: U16Array::new(&[0x3801]),
         manufacturer: PtpString::new("Sony Corporation"),
         model: PtpString::new("ZV-E10"),
@@ -81,6 +81,7 @@ fn serve(listener: TcpListener, content: Vec<u8>, storage_calls: Arc<AtomicUsize
 /// many SDIO_GetPartialLargeObject replies, like a Wi-Fi drop mid-transfer.
 fn serve_session(listener: &TcpListener, content: &[u8], storage_calls: &AtomicUsize, drop_after_chunks: Option<usize>) {
     let mut chunks_sent = 0usize;
+    let mut deleted: Vec<u32> = Vec::new();
     let (mut cmd, _) = listener.accept().unwrap();
     let init = read_packet(&mut cmd).unwrap();
     assert_eq!(init.kind, kind::INIT_COMMAND_REQUEST);
@@ -136,7 +137,16 @@ fn serve_session(listener: &TcpListener, content: &[u8], storage_calls: &AtomicU
                     send_response(&mut cmd, 0x2001, tid, Some(&u32a(&[STORAGE_MEDIA_1])))
                 }
             }
-            0x1007 => send_response(&mut cmd, 0x2001, tid, Some(&u32a(&[33, 34]))),
+            0x1007 => {
+                let left: Vec<u32> = [33, 34].into_iter().filter(|h| !deleted.contains(h)).collect();
+                send_response(&mut cmd, 0x2001, tid, Some(&u32a(&left)))
+            }
+            // DeleteObject: 33 can go, 34 is protected.
+            0x100B if params[0] == 33 => {
+                deleted.push(33);
+                send_response(&mut cmd, 0x2001, tid, None)
+            }
+            0x100B => send_response(&mut cmd, 0x200D, tid, None),
             0x1008 => {
                 let name = if params[0] == 33 { "DSC00033.JPG" } else { "DSC00034.ARW" };
                 send_response(&mut cmd, 0x2001, tid, Some(&object_info(name, content.len() as u32)))
@@ -217,8 +227,16 @@ fn lists_and_downloads_in_chunks() {
     // ...and the fast path stays in use for other files.
     assert_eq!(cam.read_chunk(33, 0, chunk, None).unwrap().len(), chunk as usize);
 
+    // Delete: a protected file is refused with its code, another goes away.
+    assert!(cam.can_delete());
+    let err = cam.delete(34).unwrap_err().to_string();
+    assert!(err.contains("0x200D"), "{err}");
+    cam.delete(33).unwrap();
+    assert_eq!(cam.list_handles().unwrap(), vec![34]);
+
     let log = cam.take_log();
     assert!(log.iter().any(|l| l.contains("0x9212")));
+    assert!(log.iter().any(|l| l.contains("delete 0x100B=true")), "{log:?}");
     assert!(log.iter().any(|l| l.contains("trying op 0x1009")), "{log:?}");
     cam.close();
     server.join().unwrap();

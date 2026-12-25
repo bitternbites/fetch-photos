@@ -44,6 +44,8 @@ data class Item(
     val thumb: Boolean,
     /** Neighbouring items with the same number are one group (a burst or one scene). */
     val group: Int,
+    /** The camera refused to delete this file. */
+    val deleteRefused: Boolean = false,
 )
 
 data class ViewState(
@@ -57,6 +59,9 @@ data class ViewState(
     val version: Long = 0,
     val printStatus: String = "",
     val printBusy: Boolean = false,
+    /** The camera lists DeleteObject in this session. */
+    val canDelete: Boolean = false,
+    val deleting: Int = 0,
 )
 
 /**
@@ -288,6 +293,12 @@ class TransferService : Service(), CameraNetwork.Listener {
 
     fun cancelPrint() = dispatch(msg("cancelPrint"))
 
+    /** Deletes exactly these files on the camera; the app has asked the user first. */
+    fun delete(handles: Collection<Int>) {
+        if (handles.isEmpty()) return
+        dispatch(msg("delete") { put("handles", JSONArray(handles.toList())) })
+    }
+
     fun download(handles: Collection<Int>) {
         if (handles.isEmpty()) return
         goForeground()
@@ -346,6 +357,8 @@ class TransferService : Service(), CameraNetwork.Listener {
             version = o.optLong("version"),
             printStatus = o.optJSONObject("print")?.optString("status").orEmpty(),
             printBusy = o.optJSONObject("print")?.optBoolean("busy") == true,
+            canDelete = o.optBoolean("canDelete"),
+            deleting = o.optInt("deleting"),
         )
         val changed = next != view
         view = next
@@ -379,6 +392,7 @@ class TransferService : Service(), CameraNetwork.Listener {
             queued = o.optBoolean("queued"),
             thumb = o.optBoolean("thumb"),
             group = o.optInt("group"),
+            deleteRefused = o.optBoolean("deleteRefused"),
         )
     }
 

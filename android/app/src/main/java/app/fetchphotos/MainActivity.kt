@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,7 +37,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -72,7 +72,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,11 +83,21 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONObject
 
@@ -102,6 +111,7 @@ data class Snapshot(
     val version: Int = 0,
     val printStatus: String = "",
     val printBusy: Boolean = false,
+    val canDelete: Boolean = false,
 )
 
 class MainActivity : ComponentActivity(), TransferService.Listener {
@@ -113,6 +123,8 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private var showLog by mutableStateOf(false)
     private var showGrouping by mutableStateOf(false)
     private var showPrint by mutableStateOf(false)
+    private var showDelete by mutableStateOf(false)
+    private var deletePairs by mutableStateOf(true)
     private var printerSsid by mutableStateOf("")
     private var printerPassword by mutableStateOf("")
     private var paper by mutableStateOf("card")
@@ -123,8 +135,8 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private val pickPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         if (uris.isNotEmpty()) printPicked(uris)
     }
-    // Groups the user opened, by the handle of their first photo.
-    private val expanded = mutableStateMapOf<Int, Boolean>()
+    // The group shown on its own, by the handle of its first photo.
+    private var openGroup by mutableStateOf<Int?>(null)
     private var ssidInput by mutableStateOf("")
     private var passInput by mutableStateOf("")
     private var scanMessage by mutableStateOf("")
@@ -182,10 +194,11 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             version = snapshot.version + 1,
             printStatus = v.printStatus,
             printBusy = v.printBusy,
+            canDelete = v.canDelete,
         )
-        // Drop selections of files that are now saved or already queued.
-        val done = v.items.filter { it.saved || it.queued || !it.loaded }.map { it.handle }.toSet()
-        if (selected.any { it in done }) selected = selected - done
+        // Drop selections of files that are now saved, queued, or gone from the camera.
+        val present = v.items.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }.toSet()
+        if (selected.any { it !in present }) selected = selected intersect present
     }
 
     /** Puts the whole log on the clipboard, so it can be pasted into a message. */
@@ -296,10 +309,32 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 if (!snap.connected) {
                     ConnectForm()
                 } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { selectUnsaved() }) { Text("選未下載") }
-                        OutlinedButton(onClick = { selected = emptySet() }) { Text("清除選取") }
-                        TextButton(onClick = { service?.refresh() }) { Text("重新整理") }
+                    if (selected.isEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { selectUnsaved() }) { Text("選未下載") }
+                            TextButton(onClick = { service?.refresh() }) { Text("重新整理") }
+                        }
+                        Text(
+                            "長按一張再拖曳，可以一次選很多張。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("已選 ${selected.size} 個", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            OutlinedButton(onClick = { selected = emptySet() }) { Text("清除選取") }
+                            TextButton(
+                                enabled = snap.canDelete && !snap.busy,
+                                onClick = { showDelete = true },
+                            ) { Text("從相機刪除", color = if (snap.canDelete) MaterialTheme.colorScheme.error else Color.Unspecified) }
+                        }
+                        if (!snap.canDelete) {
+                            Text(
+                                "這台相機在手機連線模式不允許刪除照片。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
                 Grid(snap)
@@ -307,6 +342,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         }
         if (showGrouping) GroupingDialog()
         if (showPrint) PrintDialog()
+        if (showDelete) DeleteDialog(snap)
         if (showLog) {
             val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { "（沒有記錄）" } }
             AlertDialog(
@@ -409,11 +445,59 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     @Composable
     private fun Grid(snap: Snapshot) {
-        val state = rememberLazyGridState()
         val groups = remember(snap.items) { groupsOf(snap.items) }
+        val open = openGroup?.let { first -> groups.firstOrNull { it.first().handle == first } }
+        if (open != null) {
+            BackHandler { openGroup = null }
+            GroupScreen(open, snap)
+            return
+        }
+        // One continuous grid: a group takes one cell, its first photo with a +N badge.
         val position = remember(snap.items) { snap.items.withIndex().associate { (i, item) -> item.handle to i } }
-        // Report the visible page (as list positions); the engine loads details and
-        // thumbnails for it only.
+        val state = rememberLazyGridState()
+        ReportVisible(state, position)
+        // Each cell selects every photo of its group.
+        val cells = remember(groups) { groups.map { g -> g.filter(::pickable).map { it.handle } } }
+        val cellOfKey = remember(groups) { groups.withIndex().associate { (i, g) -> g.first().handle as Any to i } }
+        LazyVerticalGrid(
+            state = state,
+            columns = GridCells.Adaptive(minSize = 108.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            contentPadding = PaddingValues(bottom = 96.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .dragToSelect(state, cells, cellOfKey),
+        ) {
+            items(groups, key = { it.first().handle }) { g ->
+                val cover = g.first()
+                if (g.size == 1) {
+                    Thumb(cover, cover.handle in selected, snap.version)
+                } else {
+                    val handles = g.map { it.handle }
+                    Thumb(
+                        cover,
+                        isSelected = handles.any { it in selected },
+                        version = snap.version,
+                        more = g.size - 1,
+                        // While selecting, a tap adds or removes the whole group.
+                        onClick = {
+                            if (selected.isEmpty()) {
+                                openGroup = cover.handle
+                            } else {
+                                val pick = g.filter(::pickable).map { it.handle }
+                                selected = if (pick.all { it in selected }) selected - pick.toSet() else selected + pick
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    /** Tells the engine which list positions are on screen, so it loads only that page. */
+    @Composable
+    private fun ReportVisible(state: LazyGridState, position: Map<Int, Int>) {
         LaunchedEffect(state, position) {
             snapshotFlow {
                 val shown = state.layoutInfo.visibleItemsInfo.mapNotNull { position[it.key as? Int] }
@@ -422,30 +506,122 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 .distinctUntilChanged()
                 .collect { (from, to) -> service?.visible(from, to) }
         }
-        LazyVerticalGrid(
-            state = state,
-            columns = GridCells.Adaptive(minSize = 108.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            contentPadding = PaddingValues(bottom = 96.dp),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            for (g in groups) {
-                if (g.size == 1) {
-                    val item = g.first()
-                    item(key = item.handle) { Thumb(item, item.handle in selected, snap.version) }
-                    continue
+    }
+
+    /** One group's photos, opened from its cell; Back returns to the grid. */
+    @Composable
+    private fun GroupScreen(g: List<Item>, snap: Snapshot) {
+        val newest = shortTime(g.first().captureDate)
+        val oldest = shortTime(g.last().captureDate)
+        val time = if (newest == oldest || oldest.isEmpty()) newest else "$oldest – ${newest.substringAfter(' ')}"
+        val pickable = g.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
+        val position = remember(snap.items) { snap.items.withIndex().associate { (i, item) -> item.handle to i } }
+        val state = rememberLazyGridState()
+        ReportVisible(state, position)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                TextButton(onClick = { openGroup = null }) { Text("← 返回") }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("${g.size} 張", style = MaterialTheme.typography.titleSmall)
+                    if (time.isNotEmpty()) {
+                        Text(time, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                val open = expanded[g.first().handle] == true
-                item(key = "group-${g.first().handle}", span = { GridItemSpan(maxLineSpan) }) {
-                    GroupHeader(g, open)
-                }
-                // A closed group shows its first photo; open it to see them all.
-                val shown = if (open) g else g.take(1)
-                items(shown, key = { it.handle }) { item ->
-                    Thumb(item, item.handle in selected, snap.version, more = if (open) 0 else g.size - 1)
+                if (pickable.isNotEmpty()) {
+                    val all = selected.containsAll(pickable)
+                    TextButton(onClick = { selected = if (all) selected - pickable.toSet() else selected + pickable }) {
+                        Text(if (all) "取消選取" else "選這組")
+                    }
                 }
             }
+            val cells = remember(g) { g.map { if (pickable(it)) listOf(it.handle) else emptyList() } }
+            val cellOfKey = remember(g) { g.withIndex().associate { (i, item) -> item.handle as Any to i } }
+            LazyVerticalGrid(
+                state = state,
+                columns = GridCells.Adaptive(minSize = 108.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 96.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .dragToSelect(state, cells, cellOfKey),
+            ) {
+                items(g, key = { it.handle }) { item -> Thumb(item, item.handle in selected, snap.version) }
+            }
+        }
+    }
+
+    private fun pickable(item: Item) = item.loaded && !item.saved && !item.queued
+
+    /**
+     * Google Photos-style selection: long-press a cell, then drag. Every cell between the
+     * first and the one under the finger is added (or removed, if the first one was
+     * already selected); dragging back undoes it. Near the top or bottom edge the grid
+     * scrolls by itself.
+     */
+    @Composable
+    private fun Modifier.dragToSelect(state: LazyGridState, cells: List<List<Int>>, cellOfKey: Map<Any, Int>): Modifier {
+        val haptics = LocalHapticFeedback.current
+        val drag = remember { DragSelection() }
+        var autoScroll by remember { mutableFloatStateOf(0f) }
+        val edge = with(LocalDensity.current) { 64.dp.toPx() }
+        val speed = with(LocalDensity.current) { 14.dp.toPx() }
+        fun cellAt(p: Offset): Int? = state.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+            p.x >= info.offset.x && p.x < info.offset.x + info.size.width &&
+                p.y >= info.offset.y && p.y < info.offset.y + info.size.height
+        }?.let { cellOfKey[it.key] }
+        fun extendTo(p: Offset) {
+            val cur = cellAt(p) ?: return
+            if (drag.start < 0 || cur == drag.current) return
+            drag.current = cur
+            val range = if (cur >= drag.start) drag.start..cur else cur..drag.start
+            val swept = range.flatMap { cells.getOrElse(it) { emptyList() } }.toSet()
+            selected = if (drag.adding) drag.base + swept else drag.base - swept
+        }
+        LaunchedEffect(autoScroll) {
+            if (autoScroll == 0f) return@LaunchedEffect
+            while (isActive) {
+                state.scrollBy(autoScroll)
+                drag.last?.let { extendTo(it) }
+                delay(16)
+            }
+        }
+        return this.pointerInput(cells, cellOfKey) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { p ->
+                    val i = cellAt(p) ?: return@detectDragGesturesAfterLongPress
+                    val first = cells.getOrElse(i) { emptyList() }
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    drag.start = i
+                    drag.current = -1
+                    drag.base = selected
+                    drag.adding = first.isEmpty() || !first.all { it in selected }
+                    drag.last = p
+                    extendTo(p)
+                },
+                onDrag = { change, _ ->
+                    if (drag.start < 0) return@detectDragGesturesAfterLongPress
+                    change.consume()
+                    val p = change.position
+                    drag.last = p
+                    autoScroll = when {
+                        p.y > size.height - edge -> speed
+                        p.y < edge -> -speed
+                        else -> 0f
+                    }
+                    extendTo(p)
+                },
+                onDragEnd = {
+                    drag.start = -1
+                    drag.last = null
+                    autoScroll = 0f
+                },
+                onDragCancel = {
+                    drag.start = -1
+                    drag.last = null
+                    autoScroll = 0f
+                },
+            )
         }
     }
 
@@ -472,34 +648,57 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             ""
         }
 
+    /** "DSC01234-Edit.JPG" -> "DSC01234": the RAW and JPEG of one shot share it. */
+    private fun stem(name: String) = name.takeWhile { it.isLetterOrDigit() }.uppercase()
+
+    /** The selection, plus the other half of each RAW+JPEG pair when asked. */
+    private fun deletePlan(items: List<Item>, pairs: Boolean): List<Item> {
+        val chosen = items.filter { it.handle in selected }
+        if (!pairs) return chosen
+        val keys = chosen.map { stem(it.filename) to it.captureDate.take(15) }.toSet()
+        return items.filter { it.loaded && (it.handle in selected || (stem(it.filename) to it.captureDate.take(15)) in keys) }
+    }
+
     @Composable
-    private fun GroupHeader(g: List<Item>, open: Boolean) {
-        val newest = shortTime(g.first().captureDate)
-        val oldest = shortTime(g.last().captureDate)
-        val time = if (newest == oldest || oldest.isEmpty()) newest else "$oldest – ${newest.substringAfter(' ')}"
-        val pickable = g.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainer)
-                .clickable { expanded[g.first().handle] = !open }
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("${if (open) "▾" else "▸"} ${g.size} 張", style = MaterialTheme.typography.titleSmall)
-                if (time.isNotEmpty()) {
-                    Text(time, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    private fun DeleteDialog(snap: Snapshot) {
+        val plan = deletePlan(snap.items, deletePairs)
+        val notSaved = plan.count { !it.saved }
+        val extra = plan.size - selected.size
+        AlertDialog(
+            onDismissRequest = { showDelete = false },
+            confirmButton = {
+                TextButton(
+                    enabled = plan.isNotEmpty() && snap.canDelete,
+                    onClick = {
+                        service?.delete(plan.map { it.handle })
+                        selected = emptySet()
+                        showDelete = false
+                    },
+                ) { Text("刪除 ${plan.size} 個檔案", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { showDelete = false }) { Text("取消") } },
+            title = { Text("從相機刪除 ${plan.size} 個檔案？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("會直接刪掉相機記憶卡上的檔案，無法復原。")
+                    if (notSaved > 0) {
+                        Text("其中 $notSaved 個還沒下載到手機。", color = MaterialTheme.colorScheme.error)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "同名的 RAW 和 JPEG 一起刪" + if (deletePairs && extra > 0) "（多 $extra 個）" else "",
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(checked = deletePairs, onCheckedChange = { deletePairs = it })
+                    }
+                    Text(
+                        plan.take(6).joinToString("、") { it.filename } + if (plan.size > 6) " 等 ${plan.size} 個" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-            }
-            if (pickable.isNotEmpty()) {
-                val all = selected.containsAll(pickable)
-                TextButton(onClick = { selected = if (all) selected - pickable.toSet() else selected + pickable }) {
-                    Text(if (all) "取消選取" else "選這組")
-                }
-            }
-        }
+            },
+        )
     }
 
     /** Copies the picked photos into this app's storage, then starts printing them. */
@@ -596,7 +795,6 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     prefs.groupGapMs = gapMs
                     prefs.groupStrictness = strictness
                     service?.applyGrouping()
-                    expanded.clear()
                     showGrouping = false
                 }) { Text("套用") }
             },
@@ -638,7 +836,13 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     }
 
     @Composable
-    private fun Thumb(item: Item, isSelected: Boolean, version: Int, more: Int = 0) {
+    private fun Thumb(
+        item: Item,
+        isSelected: Boolean,
+        version: Int,
+        more: Int = 0,
+        onClick: (() -> Unit)? = null,
+    ) {
         val bmp = remember(item.handle, item.thumb, version) { service?.thumbBitmap(item) }
         val saved = item.saved
         val shape = RoundedCornerShape(12.dp)
@@ -649,7 +853,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .border(3.dp, outline, shape)
-                .clickable(enabled = item.loaded && !item.queued) { toggle(item.handle) },
+                .clickable(enabled = onClick != null || (item.loaded && !item.queued)) {
+                    if (onClick != null) onClick() else toggle(item.handle)
+                },
         ) {
             if (bmp != null) {
                 Image(
@@ -659,19 +865,21 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            if (item.loaded) Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth(),
-            ) {
-                Text(
-                    item.filename,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                )
+            if (item.deleteRefused) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 32.dp, end = 6.dp),
+                ) {
+                    Text(
+                        "無法刪除",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
             }
             if (item.queued) {
                 Surface(
@@ -722,7 +930,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(bottom = 26.dp, end = 6.dp),
+                        .padding(6.dp),
                 ) {
                     Text(
                         "+$more",
@@ -761,4 +969,13 @@ fun ZvTheme(content: @Composable () -> Unit) {
         else -> lightColorScheme()
     }
     MaterialTheme(colorScheme = scheme, content = content)
+}
+
+/** The drag in progress: where it started, the selection before it, and whether it adds. */
+private class DragSelection {
+    var start = -1
+    var current = -1
+    var base: Set<Int> = emptySet()
+    var adding = true
+    var last: Offset? = null
 }

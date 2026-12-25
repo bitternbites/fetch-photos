@@ -11,6 +11,7 @@ pub mod op {
     pub const GET_OBJECT_INFO: u16 = 0x1008;
     pub const GET_OBJECT: u16 = 0x1009;
     pub const GET_THUMB: u16 = 0x100A;
+    pub const DELETE_OBJECT: u16 = 0x100B;
     pub const GET_PARTIAL_OBJECT: u16 = 0x101B;
 
     // Sony vendor extensions ("SDIO"), as seen on the ZV-E10.
@@ -28,6 +29,9 @@ pub mod rc {
     pub const SESSION_ALREADY_OPEN: u16 = 0x201E;
     pub const STORE_NOT_AVAILABLE: u16 = 0x2013;
     pub const DEVICE_BUSY: u16 = 0x2019;
+    pub const STORE_READ_ONLY: u16 = 0x200E;
+    pub const ACCESS_DENIED: u16 = 0x200F;
+    pub const OBJECT_WRITE_PROTECTED: u16 = 0x200D;
 }
 
 pub const FORMAT_ASSOCIATION: u16 = 0x3001;

@@ -164,10 +164,11 @@ impl Camera {
         if let Some(d) = &cam.device_info {
             let has = |o: u16| d.operations.is_empty() || d.supports(o);
             let line = format!(
-                "read ops: 0x9219={} 0x101B={} 0x1009={}",
+                "read ops: 0x9219={} 0x101B={} 0x1009={}; delete 0x100B={}",
                 has(op::SDIO_GET_PARTIAL_LARGE_OBJECT),
                 has(op::GET_PARTIAL_OBJECT),
-                has(op::GET_OBJECT)
+                has(op::GET_OBJECT),
+                d.supports(op::DELETE_OBJECT)
             );
             if !has(op::SDIO_GET_PARTIAL_LARGE_OBJECT) {
                 cam.read_method = ReadMethod::PartialObject;
@@ -233,6 +234,25 @@ impl Camera {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the camera lists PTP DeleteObject in this session. Sony's smartphone
+    /// mode may leave it out; then nothing is ever sent.
+    pub fn can_delete(&self) -> bool {
+        self.device_info.as_ref().is_some_and(|d| d.supports(op::DELETE_OBJECT))
+    }
+
+    /// Deletes one file on the card. A refusal comes back as `Error::Response`.
+    pub fn delete(&mut self, handle: u32) -> Result<()> {
+        if !self.can_delete() {
+            return Err(Error::Response { op: op::DELETE_OBJECT, code: rc::OPERATION_NOT_SUPPORTED });
+        }
+        let r = self.try_op(op::DELETE_OBJECT, &[handle, 0])?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Error::Response { op: op::DELETE_OBJECT, code: r.code })
+        }
     }
 
     pub fn object_info(&mut self, handle: u32) -> Result<ObjectInfo> {

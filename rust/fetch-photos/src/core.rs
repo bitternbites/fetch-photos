@@ -291,6 +291,11 @@ pub enum UiMsg {
         #[serde(default)]
         hosts: Vec<String>,
     },
+    /// Delete these files on the camera. The app has already asked the user, listing
+    /// exactly these files (RAW+JPEG pairs included as the user chose).
+    Delete {
+        handles: Vec<u32>,
+    },
     /// The positions in the list currently on screen (inclusive).
     Visible {
         from: usize,
@@ -326,7 +331,8 @@ pub enum UiMsg {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     Ui(UiMsg),
-    Opened { op: u64, host: String, model: String },
+    /// `can_delete`: the camera lists DeleteObject in this session.
+    Opened { op: u64, host: String, model: String, can_delete: bool },
     OpenFailed { op: u64, error: String },
     /// All object handles, newest first.
     Listed { op: u64, handles: Vec<u32> },
@@ -349,6 +355,8 @@ pub enum Msg {
     /// `retry`: the printer could not be reached, so trying again may help.
     PrintFailed { op: u64, error: String, retry: bool },
     PrintRetryDue { token: u64 },
+    Deleted { op: u64, handle: u32 },
+    DeleteFailed { op: u64, handle: u32, error: String, link_lost: bool, refused_all: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -380,6 +388,8 @@ pub enum Cmd {
     /// Read the next chunk of `entry`, appending to its partial file.
     Read { op: u64, entry: Entry },
     After { ms: u64, timer: Timer },
+    /// Delete one file on the camera's card.
+    Delete { op: u64, handle: u32 },
     /// Prepare and print one photo (runs on its own thread, not the camera's).
     Print { op: u64, file: PrintFile, paper: Paper },
     /// Stop the print in progress, if it has not started printing yet.
@@ -417,6 +427,16 @@ pub struct Model {
     pub hashes: HashMap<u32, u64>,
     pub grouping: GroupSettings,
     pub print: PrintQueue,
+    /// The camera accepts DeleteObject in this session.
+    pub can_delete: bool,
+    /// Files to delete on the camera, in order.
+    pub delete_queue: VecDeque<u32>,
+    /// Files the camera refused to delete.
+    pub delete_refused: HashSet<u32>,
+    pub delete_ok: u32,
+    pub delete_failed: u32,
+    pub delete_error: String,
+    pub delete_open: bool,
     pub thumb_failed: HashSet<u32>,
     pub list_wanted: bool,
     pub queue: VecDeque<u32>,
@@ -533,7 +553,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
     match msg {
         Msg::Ui(ui) => update_ui(m, ui, &mut cmds),
 
-        Msg::Opened { op, host, model } => {
+        Msg::Opened { op, host, model, can_delete } => {
             if !m.current(op) {
                 // A session we no longer want (disconnected meanwhile).
                 cmds.push(Cmd::Close);
@@ -542,6 +562,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 m.connected = true;
                 m.open_failures = 0;
                 m.camera_model = model.clone();
+                m.can_delete = can_delete;
                 m.hosts.retain(|h| h != &host);
                 m.hosts.insert(0, host);
                 m.status = format!("已連線：{model}");
@@ -676,6 +697,41 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             }
         }
 
+        Msg::Deleted { op, handle } => {
+            if m.current(op) {
+                m.inflight = None;
+            }
+            m.handles.retain(|&h| h != handle);
+            m.entries.remove(&handle);
+            m.thumbs.remove(&handle);
+            m.hashes.remove(&handle);
+            m.delete_refused.remove(&handle);
+            m.delete_ok += 1;
+            m.items_version += 1;
+        }
+        Msg::DeleteFailed { op, handle, error, link_lost, refused_all } => {
+            if m.current(op) {
+                m.inflight = None;
+                m.delete_failed += 1;
+                m.delete_error = error;
+                if link_lost {
+                    // Stop; the user can try again after reconnecting.
+                    m.delete_failed += m.delete_queue.len() as u32;
+                    m.delete_queue.clear();
+                    m.drop_link(&mut cmds);
+                } else {
+                    m.delete_refused.insert(handle);
+                    if refused_all {
+                        // The camera does not delete at all: the rest would fail the same way.
+                        m.can_delete = false;
+                        let rest: Vec<u32> = m.delete_queue.drain(..).collect();
+                        m.delete_failed += rest.len() as u32;
+                        m.delete_refused.extend(rest);
+                    }
+                }
+                m.items_version += 1;
+            }
+        }
         Msg::PrintStage { op, stage } => {
             if m.print.inflight == Some(op) {
                 let name = m.print.active.as_ref().map(|(f, _)| f.name.clone()).unwrap_or_default();
@@ -859,6 +915,35 @@ fn update_ui(m: &mut Model, ui: UiMsg, cmds: &mut Vec<Cmd>) {
         UiMsg::Visible { from, to } => {
             m.visible = (from, to.max(from));
         }
+        UiMsg::Delete { handles } => {
+            if !m.connected {
+                m.status = "要先連上相機才能刪除".into();
+                return;
+            }
+            if !m.can_delete {
+                m.status = "這台相機在手機連線模式不允許刪除照片".into();
+                return;
+            }
+            if m.busy() {
+                m.status = "照片還在下載，下載完再刪除".into();
+                return;
+            }
+            let fresh: Vec<u32> = handles
+                .into_iter()
+                .filter(|h| m.handles.contains(h) && !m.delete_queue.contains(h))
+                .collect();
+            if fresh.is_empty() {
+                return;
+            }
+            if !m.delete_open {
+                m.delete_open = true;
+                m.delete_ok = 0;
+                m.delete_failed = 0;
+                m.delete_error.clear();
+            }
+            m.delete_queue.extend(fresh);
+            m.status = format!("刪除中…（{} 個）", m.delete_queue.len());
+        }
         UiMsg::Print { files, paper } => {
             if m.busy() {
                 m.print.status = "照片還在下載，下載完再列印".into();
@@ -968,6 +1053,18 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
         }
         m.active = None;
     }
+    if let Some(h) = m.delete_queue.pop_front() {
+        let op = m.op();
+        return vec![Cmd::Delete { op, handle: h }];
+    }
+    if m.delete_open {
+        m.delete_open = false;
+        m.status = if m.delete_failed == 0 {
+            format!("已從相機刪除 {} 個檔案", m.delete_ok)
+        } else {
+            format!("刪除結束：成功 {} 個，失敗 {} 個（{}）", m.delete_ok, m.delete_failed, m.delete_error)
+        };
+    }
     let window = m.window();
     let missing: Vec<u32> = m.handles[window.clone()]
         .iter()
@@ -1009,6 +1106,8 @@ pub struct ItemView<'a> {
     pub thumb: bool,
     /// Neighbouring items with the same number form one group.
     pub group: u32,
+    /// The camera refused to delete this file.
+    pub delete_refused: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1032,6 +1131,9 @@ pub struct View<'a> {
     pub items: Option<Vec<ItemView<'a>>>,
     pub finished: &'a [Finished],
     pub print: PrintView<'a>,
+    pub can_delete: bool,
+    /// Files still waiting to be deleted.
+    pub deleting: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -1065,6 +1167,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     queued: queued(h),
                     thumb: m.thumbs.contains(&h),
                     group,
+                    delete_refused: m.delete_refused.contains(&h),
                 },
                 None => ItemView {
                     handle: h,
@@ -1078,6 +1181,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     queued: false,
                     thumb: false,
                     group,
+                    delete_refused: false,
                 },
             })
             .collect()
@@ -1106,6 +1210,8 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
             ok: m.print.ok,
             failed: m.print.failed,
         },
+        can_delete: m.can_delete && m.connected,
+        deleting: m.delete_queue.len(),
     }
 }
 
@@ -1129,7 +1235,7 @@ mod tests {
         update(&mut m, Msg::Ui(UiMsg::Network { ready: true, hosts: vec!["10.0.0.1".into()] }));
         let c = update(&mut m, Msg::Ui(UiMsg::Connect { hosts: vec![] }));
         let op = open_op(&c);
-        let c = update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into() });
+        let c = update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into(), can_delete: true });
         let Cmd::List { op } = c[0] else { panic!("expected List, got {c:?}") };
         let c = update(&mut m, Msg::Listed { op, handles: vec![34, 33] });
         let Cmd::Info { op, ref handles } = c[0] else { panic!("expected Info, got {c:?}") };
@@ -1226,7 +1332,7 @@ mod tests {
         // When the timer fires, it reconnects, then reads again.
         let c = update(&mut m, Msg::RetryDue { token });
         let op = open_op(&c);
-        let c = update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into() });
+        let c = update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into(), can_delete: true });
         assert!(matches!(&c[0], Cmd::Read { entry, .. } if entry.handle == 33));
         let op = m.inflight.unwrap();
         let c = update(&mut m, Msg::Completed { op, handle: 33, path: "/tmp/a".into() });
@@ -1260,7 +1366,7 @@ mod tests {
             if let Some(Cmd::After { timer: Timer::Retry(token), .. }) = c.iter().find(|c| matches!(c, Cmd::After { .. })).cloned() {
                 let c = update(&mut m, Msg::RetryDue { token });
                 let op = open_op(&c);
-                update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into() });
+                update(&mut m, Msg::Opened { op, host: "10.0.0.1".into(), model: "ZV-E10".into(), can_delete: true });
             }
         }
         assert_eq!(m.failed, 1);
@@ -1277,7 +1383,7 @@ mod tests {
         assert!(c.is_empty());
         assert!(!m.want_online);
         // A late Opened for a session nobody wants gets closed.
-        let c = update(&mut m, Msg::Opened { op: 99, host: "h".into(), model: "m".into() });
+        let c = update(&mut m, Msg::Opened { op: 99, host: "h".into(), model: "m".into(), can_delete: false });
         assert_eq!(c, vec![Cmd::Close]);
     }
 
@@ -1450,6 +1556,44 @@ mod tests {
         assert!(c.iter().all(|c| !matches!(c, Cmd::Close | Cmd::Print { .. })));
         assert!(m.print.status.contains("下載完再列印"));
         assert!(m.want_online);
+    }
+
+    #[test]
+    fn deletes_listed_files_and_marks_refusals() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![34, 33, 99] }));
+        let Cmd::Delete { op, handle } = c[0] else { panic!("{c:?}") };
+        assert_eq!(handle, 34, "in the order given; unknown handles are skipped");
+        let c = update(&mut m, Msg::Deleted { op, handle: 34 });
+        assert!(!m.handles.contains(&34) && !m.entries.contains_key(&34));
+        let Cmd::Delete { op, handle: 33 } = c[0] else { panic!("{c:?}") };
+        update(&mut m, Msg::DeleteFailed { op, handle: 33, error: "相機拒絕（0x2002）".into(), link_lost: false, refused_all: false });
+        assert!(m.status.contains("成功 1 個，失敗 1 個"), "{}", m.status);
+        assert!(view(&m, 0).items.unwrap().iter().any(|i| i.handle == 33 && i.delete_refused));
+    }
+
+    #[test]
+    fn a_camera_that_refuses_deletes_is_not_asked_again() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![34, 33] }));
+        let Cmd::Delete { op, .. } = c[0] else { panic!("{c:?}") };
+        let c = update(&mut m, Msg::DeleteFailed { op, handle: 34, error: "相機不允許刪除".into(), link_lost: false, refused_all: true });
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Delete { .. })), "{c:?}");
+        assert!(!m.can_delete && !view(&m, 0).can_delete);
+        assert_eq!(m.delete_failed, 2);
+        let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![33] }));
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Delete { .. })));
+        assert!(m.status.contains("不允許刪除"));
+    }
+
+    #[test]
+    fn no_delete_without_camera_support() {
+        let mut m = connected_model();
+        m.can_delete = false;
+        let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![33] }));
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Delete { .. })));
     }
 
     #[test]
