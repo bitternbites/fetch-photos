@@ -1,14 +1,14 @@
-//! Printing on a Canon SELPHY QX20 over Wi-Fi with CPNP, Canon's network printing
-//! protocol. The printer runs its own access point and answers at 192.168.0.1:
-//! UDP 8609 for discovery, status and opening a job, then TCP for the job, where the
+//! Prints on a Canon SELPHY QX20 over Wi-Fi with CPNP, Canon's network
+//! printing protocol. The printer runs its own access point and takes UDP for
+//! discovery, status and opening a job, then TCP for the job itself, where the
 //! printer asks for data and the client answers.
 //!
-//! Layout from the public notes at github.com/Crocmagnon/selphy-qx20 (Unlicense) and
-//! selphy_go. Headers are big-endian; job payloads are little-endian.
+//! The layouts follow the public notes at github.com/Crocmagnon/selphy-qx20,
+//! which are Unlicense, and selphy_go. Headers are big-endian, and job payloads
+//! are little-endian.
 
 use crate::print_image::{jpeg_size, Paper};
 use deku::prelude::*;
-use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,13 @@ pub const CPNP_PORT: u16 = 8609;
 pub const DEFAULT_HOST: &str = "192.168.0.1";
 /// Largest payload of one data packet.
 const MAX_DATA: usize = 4096;
+const PRINTER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the previous sheet may wait to be taken out.
+const SHEET_DEADLINE: Duration = Duration::from_secs(120);
+const JOB_DEADLINE: Duration = Duration::from_secs(300);
+const STATUS_COOLDOWN: Duration = Duration::from_millis(250);
+/// The wait between status checks while the previous sheet is still in.
+const SHEET_COOLDOWN: Duration = Duration::from_secs(1);
 
 pub mod cmd {
     pub const DISCOVER: u16 = 0x101;
@@ -37,25 +44,29 @@ pub mod request {
 
 /// Error codes with nothing in the upper 16 bits are informational.
 pub const ERROR_MASK: u32 = 0xFFFF_0000;
-/// The last print is done: the sheet is waiting to be taken out.
+/// The last print is done and its sheet is waiting to be taken out.
 pub const PAPER_PICK_WAIT: u32 = 0x10A;
-/// Overcoat finish: glossy.
+/// The glossy overcoat finish.
 pub const OVERCOAT_GLOSSY: u8 = 2;
 
+pub const HEADER_LEN: usize = 16;
+
+pub const JOB_CONTROL_LEN: usize = 64;
+
+pub const IMAGE_SLICE_LEN: usize = 104;
+
+/// Every CPNP packet starts with this. `command` has bit 15 set in
+/// responses, `sequence` is echoed in the response, and `job` comes from the
+/// response to opening a job and is 0 over UDP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DekuRead, DekuWrite)]
 #[deku(endian = "big", magic = b"CPNP")]
 pub struct Header {
-    /// Bit 15 is set in responses.
     pub command: u16,
     pub reserved: u16,
-    /// Echoed in the response.
     pub sequence: u16,
-    /// From the START_TCP response; 0 over UDP.
     pub job: u16,
     pub length: u32,
 }
-
-pub const HEADER_LEN: usize = 16;
 
 /// The printer's state as UDP status reports it, before a job.
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
@@ -84,7 +95,8 @@ pub struct JobStatus {
     pub length: u32,
 }
 
-/// START_TCP request: who is printing what (UTF-16BE, NUL padded).
+/// The request that opens a job and says who prints what, in UTF-16BE padded
+/// with NUL.
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
 pub struct StartJob {
     #[deku(pad_bytes_before = "8")]
@@ -93,7 +105,8 @@ pub struct StartJob {
     pub file: [u8; 256],
 }
 
-/// START_TCP response: the TCP port for the job (big-endian, like the header).
+/// The response to opening a job, with the job's TCP port in big-endian like
+/// the header.
 #[derive(Debug, Clone, PartialEq, Eq, DekuRead, DekuWrite)]
 #[deku(endian = "big")]
 pub struct StartJobReply {
@@ -101,11 +114,11 @@ pub struct StartJobReply {
     pub port: u16,
 }
 
-/// Start-print and end-print answers (64 bytes).
+/// The 64-byte answer to the start-print and end-print requests, where `code`
+/// is 0 to start and 3 to end.
 #[derive(Debug, Clone, PartialEq, Eq, Default, DekuRead, DekuWrite)]
 #[deku(endian = "little")]
 pub struct JobControl {
-    /// 0 = start print, 3 = end print.
     #[deku(pad_bytes_before = "2")]
     pub code: u8,
     #[deku(pad_bytes_before = "1")]
@@ -117,16 +130,13 @@ pub struct JobControl {
     pub overcoat: u8,
 }
 
-pub const JOB_CONTROL_LEN: usize = 64;
-
-/// Header in front of each slice of the JPEG (104 bytes).
+/// The 104-byte header in front of each slice of the JPEG. `code` is always
+/// 1, and `size` counts this header plus the slice.
 #[derive(Debug, Clone, PartialEq, Eq, Default, DekuRead, DekuWrite)]
 #[deku(endian = "little")]
 pub struct ImageSlice {
-    /// Always 1.
     #[deku(pad_bytes_before = "2")]
     pub code: u8,
-    /// 104 + slice length.
     #[deku(pad_bytes_before = "1")]
     pub size: u32,
     #[deku(pad_bytes_before = "4")]
@@ -140,55 +150,43 @@ pub struct ImageSlice {
     pub length: u32,
 }
 
-pub const IMAGE_SLICE_LEN: usize = 104;
-
-fn utf16be<const N: usize>(s: &str) -> [u8; N] {
-    let mut out = [0u8; N];
-    for (i, b) in s.encode_utf16().flat_map(u16::to_be_bytes).take(N).enumerate() {
-        out[i] = b;
-    }
-    out
-}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PrintError {
+    #[error("和印表機的連線中斷（{0}）")]
     Io(io::Error),
-    /// Nothing answered: the phone is not on the printer's Wi-Fi, or the printer sleeps.
+    /// Nothing answered, so the phone is not on the printer's Wi-Fi or the
+    /// printer sleeps.
+    #[error("找不到印表機：請確認 QX20 開著，手機連在它的 Wi-Fi 上")]
     NoPrinter,
-    /// A real printer error (upper 16 bits set); the printer needs a power cycle.
+    /// A real printer error has the upper 16 bits set, and the printer then
+    /// needs a power cycle.
+    #[error("印表機錯誤 0x{0:X}，請關機再開機")]
     Printer(u32),
-    /// The printer stayed busy, e.g. the last sheet was never taken out.
+    /// The printer stayed busy, usually because the last sheet was never taken
+    /// out.
+    #[error("印表機一直忙碌（0x{0:X}），請拿走印好的相紙")]
     Busy(u32),
+    #[error("影像 {width}×{height} 超出印表機可印的範圍")]
     Bounds { width: u32, height: u32 },
+    #[error("印表機回應看不懂：{0}")]
     Protocol(String),
+    #[error("列印逾時")]
     Timeout,
+    #[error("已取消列印")]
     Cancelled,
 }
 
+type Result<T> = std::result::Result<T, PrintError>;
+
 impl PrintError {
-    /// Worth trying again after reconnecting.
+    /// Tells whether trying again after reconnecting may help.
     pub fn retryable(&self) -> bool {
         matches!(self, PrintError::Io(_) | PrintError::NoPrinter)
     }
 }
 
-impl fmt::Display for PrintError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PrintError::Io(e) => write!(f, "和印表機的連線中斷（{e}）"),
-            PrintError::NoPrinter => f.write_str("找不到印表機：請確認 QX20 開著，手機連在它的 Wi-Fi 上"),
-            PrintError::Printer(code) => write!(f, "印表機錯誤 0x{code:X}，請關機再開機"),
-            PrintError::Busy(code) => write!(f, "印表機一直忙碌（0x{code:X}），請拿走印好的相紙"),
-            PrintError::Bounds { width, height } => write!(f, "影像 {width}×{height} 超出印表機可印的範圍"),
-            PrintError::Protocol(s) => write!(f, "印表機回應看不懂：{s}"),
-            PrintError::Timeout => f.write_str("列印逾時"),
-            PrintError::Cancelled => f.write_str("已取消列印"),
-        }
-    }
-}
-
-impl std::error::Error for PrintError {}
-
+/// A timeout means the printer did not answer, which reads better as no
+/// printer than as a broken link.
 impl From<io::Error> for PrintError {
     fn from(e: io::Error) -> Self {
         match e.kind() {
@@ -198,31 +196,28 @@ impl From<io::Error> for PrintError {
     }
 }
 
-fn bad(e: DekuError) -> PrintError {
-    PrintError::Protocol(e.to_string())
-}
-
 /// Where the job is, for the status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Connecting,
     /// The previous sheet is still in the printer.
     RemoveSheet,
-    /// Percent of the image sent.
+    /// Gives the percent of the image sent.
     Sending(u8),
     Printing,
 }
 
+/// Where the printer is and how long to wait for it. `sheet_deadline` bounds
+/// the wait for the previous sheet to be taken out, and `job_deadline` bounds
+/// one whole job.
 #[derive(Debug, Clone)]
 pub struct PrinterOptions {
     pub host: String,
     pub port: u16,
     pub timeout: Duration,
-    /// How long to wait for the previous sheet to be taken out.
-    pub busy_wait: Duration,
-    /// How long one job may take.
-    pub job_timeout: Duration,
-    pub poll: Duration,
+    pub sheet_deadline: Duration,
+    pub job_deadline: Duration,
+    pub status_cooldown: Duration,
 }
 
 impl Default for PrinterOptions {
@@ -230,10 +225,10 @@ impl Default for PrinterOptions {
         PrinterOptions {
             host: DEFAULT_HOST.into(),
             port: CPNP_PORT,
-            timeout: Duration::from_secs(5),
-            busy_wait: Duration::from_secs(120),
-            job_timeout: Duration::from_secs(300),
-            poll: Duration::from_millis(250),
+            timeout: PRINTER_TIMEOUT,
+            sheet_deadline: SHEET_DEADLINE,
+            job_deadline: JOB_DEADLINE,
+            status_cooldown: STATUS_COOLDOWN,
         }
     }
 }
@@ -246,16 +241,22 @@ struct Link {
 }
 
 impl Link {
-    fn packet(&mut self, command: u16, payload: &[u8]) -> Result<Vec<u8>, PrintError> {
+    fn packet(&mut self, command: u16, payload: &[u8]) -> Result<Vec<u8>> {
         self.seq = self.seq.wrapping_add(1);
-        let header = Header { command, reserved: 0, sequence: self.seq, job: self.job, length: payload.len() as u32 };
+        let header = Header {
+            command,
+            reserved: 0,
+            sequence: self.seq,
+            job: self.job,
+            length: payload.len() as u32,
+        };
         let mut p = header.to_bytes().map_err(bad)?;
         p.extend_from_slice(payload);
         Ok(p)
     }
 
     /// Sends one command and returns the reply's header and payload.
-    fn call(&mut self, command: u16, payload: &[u8]) -> Result<(Header, Vec<u8>), PrintError> {
+    fn call(&mut self, command: u16, payload: &[u8]) -> Result<(Header, Vec<u8>)> {
         let p = self.packet(command, payload)?;
         if let Some(tcp) = self.tcp.as_mut() {
             tcp.write_all(&p)?;
@@ -263,7 +264,10 @@ impl Link {
             tcp.read_exact(&mut h)?;
             let (_, header) = Header::from_bytes((&h, 0)).map_err(bad)?;
             if header.length as usize > 1 << 20 {
-                return Err(PrintError::Protocol(format!("reply of {} bytes", header.length)));
+                return Err(PrintError::Protocol(format!(
+                    "reply of {} bytes",
+                    header.length
+                )));
             }
             let mut body = vec![0u8; header.length as usize];
             tcp.read_exact(&mut body)?;
@@ -277,44 +281,57 @@ impl Link {
     }
 }
 
-fn resolve(host: &str, port: u16) -> Result<SocketAddr, PrintError> {
-    (host, port).to_socket_addrs()?.next().ok_or(PrintError::NoPrinter)
-}
-
-/// Whether a printer answers at `opts.host` (a quick discover).
-pub fn reachable(opts: &PrinterOptions) -> bool {
-    let Ok(addr) = resolve(&opts.host, opts.port) else { return false };
-    let Ok(udp) = UdpSocket::bind("0.0.0.0:0") else { return false };
-    let _ = udp.set_read_timeout(Some(Duration::from_secs(1)));
-    if udp.connect(addr).is_err() {
-        return false;
+fn utf16be<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    for (i, b) in s
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .take(N)
+        .enumerate()
+    {
+        out[i] = b;
     }
-    let mut link = Link { udp, tcp: None, seq: 0, job: 0 };
-    link.call(cmd::DISCOVER, &[]).is_ok()
+    out
 }
 
-/// Prints one prepared JPEG (see `print_image::prepare`) on `paper`, borderless and
-/// glossy. Returns the printer's model line on success.
+fn bad(e: DekuError) -> PrintError {
+    PrintError::Protocol(e.to_string())
+}
+
+/// Prints one JPEG from `print_image::prepare` on `paper`, borderless and
+/// glossy, and returns the printer's model line.
 pub fn print_jpeg(
     opts: &PrinterOptions,
     jpeg: &[u8],
     paper: Paper,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Stage),
-) -> Result<String, PrintError> {
-    let (width, height) = jpeg_size(jpeg).ok_or_else(|| PrintError::Protocol("not a JPEG".into()))?;
+) -> Result<String> {
+    let (width, height) =
+        jpeg_size(jpeg).ok_or_else(|| PrintError::Protocol("not a JPEG".into()))?;
     progress(Stage::Connecting);
-    let addr = resolve(&opts.host, opts.port)?;
+    let addr = (opts.host.as_str(), opts.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or(PrintError::NoPrinter)?;
     let udp = UdpSocket::bind("0.0.0.0:0")?;
     udp.set_read_timeout(Some(opts.timeout))?;
     udp.connect(addr)?;
-    let mut link = Link { udp, tcp: None, seq: 0, job: 0 };
+    let mut link = Link {
+        udp,
+        tcp: None,
+        seq: 0,
+        job: 0,
+    };
     link.call(cmd::DISCOVER, &[])?;
     let (_, id) = link.call(cmd::ID, &[0; 4])?;
-    let model = String::from_utf8_lossy(id.get(2..).unwrap_or_default()).trim_matches('\0').to_string();
+    let model = String::from_utf8_lossy(id.get(2..).unwrap_or_default())
+        .trim_matches('\0')
+        .to_string();
 
-    // Wait out informational states, such as the last sheet not taken out yet.
-    let deadline = Instant::now() + opts.busy_wait;
+    // Informational states, such as the last sheet not taken out yet, are
+    // waited out.
+    let deadline = Instant::now() + opts.sheet_deadline;
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(PrintError::Cancelled);
@@ -331,18 +348,26 @@ pub fn print_jpeg(
             return Err(PrintError::Busy(s.error));
         }
         progress(Stage::RemoveSheet);
-        std::thread::sleep(opts.poll.max(Duration::from_millis(50)) * 4);
+        std::thread::sleep(SHEET_COOLDOWN.min(opts.status_cooldown * 4));
     };
     let fits = |v: u32, lo: u16, hi: u16| lo as u32 <= v && v <= hi as u32;
-    if !(fits(width, status.min_width, status.max_width) && fits(height, status.min_height, status.max_height)) {
+    if !(fits(width, status.min_width, status.max_width)
+        && fits(height, status.min_height, status.max_height))
+    {
         return Err(PrintError::Bounds { width, height });
     }
     link.call(cmd::FLUSH, &[0; 4])?;
-    let start = StartJob { app: utf16be("Fetch Photos"), user: utf16be("user"), file: utf16be("photo.jpg") };
+    let start = StartJob {
+        app: utf16be("Fetch Photos"),
+        user: utf16be("user"),
+        file: utf16be("photo.jpg"),
+    };
     let (header, body) = link.call(cmd::START_TCP, &start.to_bytes().map_err(bad)?)?;
     let (_, reply) = StartJobReply::from_bytes((&body, 0)).map_err(bad)?;
     if reply.port == 0 {
-        return Err(PrintError::Protocol("printer gave no job port; restart it".into()));
+        return Err(PrintError::Protocol(
+            "printer gave no job port; restart it".into(),
+        ));
     }
     link.job = header.job;
     let tcp = TcpStream::connect_timeout(&SocketAddr::new(addr.ip(), reply.port), opts.timeout)?;
@@ -351,13 +376,13 @@ pub fn print_jpeg(
     tcp.set_nodelay(true)?;
     link.tcp = Some(tcp);
 
-    let deadline = Instant::now() + opts.job_timeout;
+    let deadline = Instant::now() + opts.job_deadline;
     let mut last: Option<Vec<u8>> = None;
     let mut sent = 0usize;
     while Instant::now() < deadline {
         let (_, body) = link.call(cmd::STATUS, &[])?;
         if last.as_ref() == Some(&body) {
-            std::thread::sleep(opts.poll);
+            std::thread::sleep(opts.status_cooldown);
             continue;
         }
         let (_, s) = JobStatus::from_bytes((&body, 0)).map_err(bad)?;
@@ -366,14 +391,16 @@ pub fn print_jpeg(
             return Err(PrintError::Printer(s.error));
         }
         if s.request & 0xFF != 0 {
-            return Err(PrintError::Protocol("printer asked for overcoat data".into()));
+            return Err(PrintError::Protocol(
+                "printer asked for overcoat data".into(),
+            ));
         }
         // Once the image is sent, the job cannot be taken back.
         if sent == 0 && cancel.load(Ordering::Relaxed) {
             return Err(PrintError::Cancelled);
         }
         match s.request {
-            0 => std::thread::sleep(opts.poll),
+            0 => std::thread::sleep(opts.status_cooldown),
             request::START_PRINT => {
                 let c = JobControl {
                     code: 0,
@@ -405,7 +432,8 @@ pub fn print_jpeg(
                 chunk.resize(IMAGE_SLICE_LEN + len, 0);
                 for (i, part) in chunk.chunks(MAX_DATA).enumerate() {
                     link.call(cmd::DATA, part)?;
-                    let done = (off + (i * MAX_DATA).saturating_sub(IMAGE_SLICE_LEN)).min(jpeg.len());
+                    let done =
+                        (off + (i * MAX_DATA).saturating_sub(IMAGE_SLICE_LEN)).min(jpeg.len());
                     if len > 1024 {
                         progress(Stage::Sending((done * 100 / jpeg.len().max(1)) as u8));
                     }
@@ -413,7 +441,11 @@ pub fn print_jpeg(
                 sent = sent.max(end);
             }
             request::END_PRINT => {
-                let c = JobControl { code: 3, size: JOB_CONTROL_LEN as u32, ..Default::default() };
+                let c = JobControl {
+                    code: 3,
+                    size: JOB_CONTROL_LEN as u32,
+                    ..Default::default()
+                };
                 link.call(cmd::DATA, &c.to_bytes().map_err(bad)?)?;
                 progress(Stage::Printing);
                 return Ok(model);
@@ -429,24 +461,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layouts_match_the_protocol_notes() {
-        let h = Header { command: cmd::STATUS, reserved: 0, sequence: 7, job: 2, length: 4 }.to_bytes().unwrap();
-        assert_eq!(h, [b'C', b'P', b'N', b'P', 0x01, 0x20, 0, 0, 0, 7, 0, 2, 0, 0, 0, 4]);
-        let c = JobControl { code: 0, size: 64, images: 1, paper: 18, overcoat: 2 }.to_bytes().unwrap();
+    fn layouts_encoded_as_protocol_notes() {
+        let h = Header {
+            command: cmd::STATUS,
+            reserved: 0,
+            sequence: 7,
+            job: 2,
+            length: 4,
+        }
+        .to_bytes()
+        .unwrap();
+        assert_eq!(
+            h,
+            [b'C', b'P', b'N', b'P', 0x01, 0x20, 0, 0, 0, 7, 0, 2, 0, 0, 0, 4]
+        );
+        let c = JobControl {
+            code: 0,
+            size: 64,
+            images: 1,
+            paper: 18,
+            overcoat: 2,
+        }
+        .to_bytes()
+        .unwrap();
         assert_eq!(c.len(), JOB_CONTROL_LEN);
         assert_eq!((c[4], c[12], c[14], c[16]), (64, 1, 18, 2));
-        let s = ImageSlice { code: 1, size: 120, images: 1, file_size: 1000, width: 644, height: 826, offset: 5, length: 16 }
-            .to_bytes()
-            .unwrap();
+        let s = ImageSlice {
+            code: 1,
+            size: 120,
+            images: 1,
+            file_size: 1000,
+            width: 644,
+            height: 826,
+            offset: 5,
+            length: 16,
+        }
+        .to_bytes()
+        .unwrap();
         assert_eq!(s.len(), IMAGE_SLICE_LEN);
         assert_eq!((s[2], s[12]), (1, 1));
         assert_eq!(u32::from_le_bytes(s[0x14..0x18].try_into().unwrap()), 1000);
         assert_eq!(u32::from_le_bytes(s[0x18..0x1C].try_into().unwrap()), 644);
         assert_eq!(u32::from_le_bytes(s[0x60..0x64].try_into().unwrap()), 5);
-        assert_eq!(StartJob { app: [0; 64], user: [0; 64], file: [0; 256] }.to_bytes().unwrap().len(), 0x188);
+        assert_eq!(
+            StartJob {
+                app: [0; 64],
+                user: [0; 64],
+                file: [0; 256]
+            }
+            .to_bytes()
+            .unwrap()
+            .len(),
+            0x188
+        );
         let mut status = vec![0u8; 140];
         status[132..140].copy_from_slice(&[0x84, 2, 0, 3, 0x50, 3, 0x3A, 3]);
         let (_, u) = UdpStatus::from_bytes((&status, 0)).unwrap();
-        assert_eq!((u.min_width, u.min_height, u.max_width, u.max_height), (644, 768, 848, 826));
+        assert_eq!(
+            (u.min_width, u.min_height, u.max_width, u.max_height),
+            (644, 768, 848, 826)
+        );
     }
 }

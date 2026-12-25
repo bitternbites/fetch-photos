@@ -1,18 +1,24 @@
-//! Desktop test tool. Connect a laptop to the camera's DIRECT-xxxx Wi-Fi, then:
+//! Desktop test tool. Connect a laptop to the camera's DIRECT-xxxx Wi-Fi and
+//! run one of these, with FETCH_PHOTOS_VERBOSE set to see the camera's log.
+//!
 //!   fetch-photos-cli discover
 //!   fetch-photos-cli list  <camera-ip>
 //!   fetch-photos-cli get   <camera-ip> <handle> <output-file>
 //!   fetch-photos-cli thumb <camera-ip> <handle> <output-file>
 
+use fetch_photos::runtime::CHUNK;
+use fetch_photos::{Camera, Options};
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::time::Duration;
-use fetch_photos::{Camera, Options};
 
-const CHUNK: u32 = 3 * 1024 * 1024;
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn usage() -> ! {
-    eprintln!("usage: fetch-photos-cli discover | list <ip> | get <ip> <handle> <out> | thumb <ip> <handle> <out>");
+    eprintln!(
+        "usage: fetch-photos-cli discover | list <ip> | get <ip> <handle> <out> \
+         | thumb <ip> <handle> <out>"
+    );
     std::process::exit(2)
 }
 
@@ -31,9 +37,11 @@ fn open(ip: &str) -> Camera {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let verbose = std::env::var("FETCH_PHOTOS_VERBOSE").is_ok();
+    if std::env::var("FETCH_PHOTOS_VERBOSE").is_ok() {
+        fetch_photos::applog::install(true);
+    }
     match args.first().map(String::as_str) {
-        Some("discover") => match fetch_photos::ssdp::discover(Duration::from_secs(5)) {
+        Some("discover") => match fetch_photos::ssdp::discover(DISCOVER_TIMEOUT) {
             Ok(Some(h)) => println!("{h}"),
             Ok(None) => {
                 eprintln!("no camera answered");
@@ -52,29 +60,37 @@ fn main() {
             });
             for h in handles {
                 match cam.object_info(h) {
-                    Ok(oi) if !oi.is_folder() => println!("{h}\t{}\t{}\t{}", oi.filename, oi.compressed_size, oi.capture_date),
+                    Ok(oi) if !oi.is_folder() => println!(
+                        "{h}\t{}\t{}\t{}",
+                        oi.filename, oi.compressed_size, oi.capture_date
+                    ),
                     Ok(_) => {}
                     Err(e) => eprintln!("{h}: {e}"),
-                }
-            }
-            if verbose {
-                for l in cam.take_log() {
-                    eprintln!("{l}");
                 }
             }
             cam.close();
         }
         Some("get") if args.len() == 4 => {
             let handle: u32 = args[2].parse().unwrap_or_else(|_| usage());
-            let mut f = OpenOptions::new().create(true).append(true).open(&args[3]).expect("open output");
-            let mut offset = f.seek(SeekFrom::End(0)).unwrap();
+            let fail = |e: std::io::Error| -> ! {
+                eprintln!("cannot write {}: {e}", args[3]);
+                std::process::exit(1)
+            };
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&args[3])
+                .unwrap_or_else(|e| fail(e));
+            let mut offset = f.seek(SeekFrom::End(0)).unwrap_or_else(|e| fail(e));
             let mut cam = open(&args[1]);
             loop {
-                let chunk = cam.read_chunk(handle, offset, CHUNK, None).unwrap_or_else(|e| {
-                    eprintln!("stopped at {offset} bytes: {e} (run again to resume)");
-                    std::process::exit(1)
-                });
-                f.write_all(&chunk).unwrap();
+                let chunk = cam
+                    .read_chunk(handle, offset, CHUNK, None)
+                    .unwrap_or_else(|e| {
+                        eprintln!("stopped at {offset} bytes: {e} (run again to resume)");
+                        std::process::exit(1)
+                    });
+                f.write_all(&chunk).unwrap_or_else(|e| fail(e));
                 offset += chunk.len() as u64;
                 eprint!("\r{} MB", offset / 1_000_000);
                 if (chunk.len() as u32) < CHUNK {
@@ -91,7 +107,10 @@ fn main() {
                 eprintln!("thumb failed: {e}");
                 std::process::exit(1)
             });
-            std::fs::write(&args[3], t).unwrap();
+            if let Err(e) = std::fs::write(&args[3], t) {
+                eprintln!("cannot write {}: {e}", args[3]);
+                std::process::exit(1)
+            }
             cam.close();
         }
         _ => usage(),

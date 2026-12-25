@@ -1,9 +1,10 @@
 //! Parses the Wi-Fi QR code that Sony cameras show for Imaging Edge Mobile.
-//!
-//! Format seen on a ZV-E10: `W01:S:<id>;P:<password>;C:<model>;M:<mac>;`
-//! The network name is then `DIRECT-<id>:<model>` (for example `DIRECT-u6E1:ZV-E10`).
+//! A ZV-E10 shows `W01:S:<id>;P:<password>;C:<model>;M:<mac>;`, and its
+//! network is then named like `DIRECT-u6E1:ZV-E10`.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CameraQr {
     pub ssid: String,
     pub password: String,
@@ -11,11 +12,19 @@ pub struct CameraQr {
     pub mac: String,
 }
 
+impl CameraQr {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a camera QR must be serializable")
+    }
+}
+
 pub fn parse_camera_qr(text: &str) -> Option<CameraQr> {
     let body = text.trim().strip_prefix("W01:")?;
     let (mut s, mut p, mut c, mut m) = (None, None, None, None);
     for field in body.split(';') {
-        let Some((k, v)) = field.split_once(':') else { continue };
+        let Some((k, v)) = field.split_once(':') else {
+            continue;
+        };
         match k {
             "S" => s = Some(v),
             "P" => p = Some(v),
@@ -34,19 +43,12 @@ pub fn parse_camera_qr(text: &str) -> Option<CameraQr> {
     } else {
         format!("DIRECT-{id}:{model}")
     };
-    Some(CameraQr { ssid, password, model, mac: m.unwrap_or("").to_string() })
-}
-
-impl CameraQr {
-    pub fn to_json(&self) -> String {
-        serde_json::json!({
-            "ssid": self.ssid,
-            "password": self.password,
-            "model": self.model,
-            "mac": self.mac,
-        })
-        .to_string()
-    }
+    Some(CameraQr {
+        ssid,
+        password,
+        model,
+        mac: m.unwrap_or("").to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -54,7 +56,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_zv_e10_code() {
+    fn camera_qr_parsed_from_zv_e10_code() {
         let q = parse_camera_qr("W01:S:u6E1;P:abcd1234;C:ZV-E10;M:3490EAF14D71;").unwrap();
         assert_eq!(q.ssid, "DIRECT-u6E1:ZV-E10");
         assert_eq!(q.password, "abcd1234");
@@ -63,14 +65,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_codes() {
+    fn camera_qr_rejected_for_other_codes() {
         assert!(parse_camera_qr("https://example.com").is_none());
         assert!(parse_camera_qr("WIFI:S:home;T:WPA;P:x;;").is_none());
         assert!(parse_camera_qr("W01:P:x;C:ZV-E10;").is_none());
     }
 
     #[test]
-    fn keeps_full_ssid_when_given() {
+    fn camera_qr_ssid_kept_when_given_in_full() {
         let q = parse_camera_qr("W01:S:DIRECT-ab12:ILCE-6400;P:pw;").unwrap();
         assert_eq!(q.ssid, "DIRECT-ab12:ILCE-6400");
     }

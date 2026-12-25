@@ -1,10 +1,11 @@
-//! End-to-end test against a fake SELPHY QX20 that speaks CPNP like the real one.
+//! End-to-end test against a fake SELPHY QX20 that speaks CPNP like the real
+//! one.
 
 use deku::{DekuContainerRead, DekuContainerWrite};
 use fetch_photos::print_image::{jpeg_size, prepare, Layout, Paper};
 use fetch_photos::selphy::{
-    cmd, print_jpeg, request, Header, ImageSlice, JobControl, PrintError, PrinterOptions, Stage, StartJobReply, HEADER_LEN,
-    IMAGE_SLICE_LEN, PAPER_PICK_WAIT,
+    cmd, print_jpeg, request, Header, ImageSlice, JobControl, PrintError, PrinterOptions, Stage,
+    StartJobReply, HEADER_LEN, IMAGE_SLICE_LEN, PAPER_PICK_WAIT,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
@@ -13,9 +14,15 @@ use std::thread;
 use std::time::Duration;
 
 fn reply(h: &Header, job: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = Header { command: h.command | 0x8000, reserved: 0, sequence: h.sequence, job, length: body.len() as u32 }
-        .to_bytes()
-        .unwrap();
+    let mut out = Header {
+        command: h.command | 0x8000,
+        reserved: 0,
+        sequence: h.sequence,
+        job,
+        length: body.len() as u32,
+    }
+    .to_bytes()
+    .unwrap();
     out.extend_from_slice(body);
     out
 }
@@ -44,8 +51,9 @@ struct Received {
     ended: bool,
 }
 
-/// One print job. `busy_first`: report "remove the last sheet" once before the job.
-/// `fail_with`: report this error code once the image is requested.
+/// Serves one print job. With `busy_first` the printer asks once to remove the
+/// last sheet, and with `fail_with` it reports that code once the image is
+/// requested.
 fn serve(udp: UdpSocket, tcp: TcpListener, busy_first: bool, fail_with: Option<u32>) -> Received {
     let mut buf = vec![0u8; 8192];
     let mut busy = busy_first;
@@ -67,14 +75,22 @@ fn serve(udp: UdpSocket, tcp: TcpListener, busy_first: bool, fail_with: Option<u
             }
             other => panic!("unexpected UDP command 0x{other:X}"),
         };
-        udp.send_to(&reply(&h, if h.command == cmd::START_TCP { 5 } else { 0 }, &body), from).unwrap();
+        udp.send_to(
+            &reply(&h, if h.command == cmd::START_TCP { 5 } else { 0 }, &body),
+            from,
+        )
+        .unwrap();
         if h.command == cmd::START_TCP {
             break;
         }
     }
 
     let (mut s, _) = tcp.accept().unwrap();
-    let mut got = Received { paper: 0, jpeg: Vec::new(), ended: false };
+    let mut got = Received {
+        paper: 0,
+        jpeg: Vec::new(),
+        ended: false,
+    };
     let mut file_size = 0usize;
     // What the printer asks next.
     let mut state = request::START_PRINT;
@@ -111,14 +127,16 @@ fn serve(udp: UdpSocket, tcp: TcpListener, busy_first: bool, fail_with: Option<u
                     request::PRINT_DATA => {
                         pending.extend_from_slice(&body);
                         if pending.len() >= IMAGE_SLICE_LEN {
-                            let (_, slice) = ImageSlice::from_bytes((&pending[..IMAGE_SLICE_LEN], 0)).unwrap();
+                            let (_, slice) =
+                                ImageSlice::from_bytes((&pending[..IMAGE_SLICE_LEN], 0)).unwrap();
                             file_size = slice.file_size as usize;
                             if pending.len() == IMAGE_SLICE_LEN + slice.length as usize {
                                 let data = pending[IMAGE_SLICE_LEN..].to_vec();
                                 pending.clear();
                                 if slice.length == 16 {
                                     assert_eq!(data.len(), 16);
-                                    expect = 1; // tiny slice done, ask for the whole file
+                                    // After the tiny slice, the whole file is asked for.
+                                    expect = 1;
                                 } else {
                                     got.jpeg = data;
                                     state = request::END_PRINT;
@@ -145,55 +163,83 @@ fn serve(udp: UdpSocket, tcp: TcpListener, busy_first: bool, fail_with: Option<u
 }
 
 fn photo() -> Vec<u8> {
-    let img = image::RgbImage::from_fn(1600, 1067, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+    let img = image::RgbImage::from_fn(1600, 1067, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+    });
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&img).unwrap();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode_image(&img)
+        .unwrap();
     out
 }
 
-fn printer(busy_first: bool, fail_with: Option<u32>) -> (PrinterOptions, thread::JoinHandle<Received>) {
+fn printer(
+    busy_first: bool,
+    fail_with: Option<u32>,
+) -> (PrinterOptions, thread::JoinHandle<Received>) {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let opts = PrinterOptions {
         host: "127.0.0.1".into(),
         port: udp.local_addr().unwrap().port(),
         timeout: Duration::from_secs(5),
-        busy_wait: Duration::from_secs(10),
-        job_timeout: Duration::from_secs(20),
-        poll: Duration::from_millis(5),
+        sheet_deadline: Duration::from_secs(10),
+        job_deadline: Duration::from_secs(20),
+        status_cooldown: Duration::from_millis(5),
     };
-    (opts, thread::spawn(move || serve(udp, tcp, busy_first, fail_with)))
+    (
+        opts,
+        thread::spawn(move || serve(udp, tcp, busy_first, fail_with)),
+    )
 }
 
 #[test]
-fn prints_a_photo_on_card_paper() {
+fn photo_printed_on_card_paper() {
     let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
     assert_eq!(jpeg_size(&jpeg), Some((644, 826)));
     let (opts, server) = printer(true, None);
     let mut stages = Vec::new();
-    let model = print_jpeg(&opts, &jpeg, Paper::Card, &AtomicBool::new(false), &mut |s| stages.push(s)).unwrap();
+    let model = print_jpeg(
+        &opts,
+        &jpeg,
+        Paper::Card,
+        &AtomicBool::new(false),
+        &mut |s| stages.push(s),
+    )
+    .unwrap();
     assert!(model.contains("SELPHY QX20"), "{model}");
     let got = server.join().unwrap();
     assert_eq!(got.paper, 18);
     assert!(got.jpeg == jpeg, "the printer got the exact JPEG");
     assert!(got.ended);
-    assert!(stages.contains(&Stage::RemoveSheet), "waited for the last sheet: {stages:?}");
+    assert!(
+        stages.contains(&Stage::RemoveSheet),
+        "waited for the last sheet: {stages:?}"
+    );
     assert_eq!(stages.last(), Some(&Stage::Printing));
 }
 
 #[test]
-fn reports_a_printer_error() {
+fn print_failed_with_printer_error() {
     let jpeg = prepare(&photo(), Paper::Square, Layout::Fit).unwrap();
     let (opts, server) = printer(false, Some(0x00FF_0001));
-    let err = print_jpeg(&opts, &jpeg, Paper::Square, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+    let err = print_jpeg(
+        &opts,
+        &jpeg,
+        Paper::Square,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert!(matches!(err, PrintError::Printer(0x00FF_0001)), "{err}");
     assert!(!err.retryable());
     drop(server);
 }
 
 #[test]
-fn no_printer_is_retryable() {
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap(); // bound but silent
+fn print_retryable_when_no_printer_answers() {
+    // The socket is bound but never answers.
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let opts = PrinterOptions {
         host: "127.0.0.1".into(),
         port: udp.local_addr().unwrap().port(),
@@ -201,36 +247,51 @@ fn no_printer_is_retryable() {
         ..PrinterOptions::default()
     };
     let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
-    let err = print_jpeg(&opts, &jpeg, Paper::Card, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
+    let err = print_jpeg(
+        &opts,
+        &jpeg,
+        Paper::Card,
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert!(err.retryable(), "{err}");
 }
 
 #[test]
-fn engine_prints_a_queued_photo() {
+fn queued_photo_printed_by_engine() {
     use fetch_photos::core::{PrintFile, UiMsg};
     use fetch_photos::runtime::{Config, Engine};
     use std::time::Instant;
 
-    let dir = std::env::temp_dir().join(format!("fetch-photos-print-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("a.jpg");
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("a.jpg");
     std::fs::write(&path, photo()).unwrap();
     let (opts, server) = printer(false, None);
-    let mut config = Config::new(&dir);
+    let mut config = Config::new(dir.path());
     config.printer = opts;
     let engine = Engine::start(config);
     engine.dispatch(UiMsg::PrinterNetwork { ready: true });
     engine.dispatch(UiMsg::Print {
-        files: vec![PrintFile { path: path.to_string_lossy().into_owned(), name: "a.jpg".into(), layout: Layout::Fit }],
+        files: vec![PrintFile {
+            path: path.to_string_lossy().into_owned(),
+            name: "a.jpg".into(),
+            layout: Layout::Fit,
+        }],
         paper: Paper::Card,
     });
     let start = Instant::now();
     while engine.with_model(|m| m.print.open || m.print.ok + m.print.failed == 0) {
-        assert!(start.elapsed() < Duration::from_secs(20), "print did not finish");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "print did not finish"
+        );
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(engine.with_model(|m| (m.print.ok, m.print.status.clone())), (1, "列印完成：1 張".to_string()));
+    assert_eq!(
+        engine.with_model(|m| (m.print.ok, m.print.status.clone())),
+        (1, "列印完成：1 張".to_string())
+    );
     assert_eq!(jpeg_size(&server.join().unwrap().jpeg), Some((644, 826)));
     assert!(!path.exists(), "the copy is removed after printing");
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -33,7 +33,7 @@ Downloads run in a foreground service. A dropped link reconnects and resumes fro
 
 ### 3. Delete from the camera
 
-With photos selected, **從相機刪除** (delete from camera) removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line `delete 0x100B=` shows it); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **無法刪除**.
+With photos selected, **從相機刪除** (delete from camera) removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line that starts `Camera reads by` ends with `deletes true` or `deletes false`); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **無法刪除**.
 
 On a real ZV-E10 (first generation) in smartphone mode, the camera does not offer `DeleteObject`, so the button stays off and the app says so (tested 2026-12-25). Delete those photos on the camera itself.
 
@@ -76,7 +76,7 @@ Photos are turned upright from EXIF and printed borderless and glossy; the print
 
 ### 7. Logs
 
-**記錄** (log) shows the connection log; **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
+**記錄** (log) shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
 
 ## Desktop CLI
 

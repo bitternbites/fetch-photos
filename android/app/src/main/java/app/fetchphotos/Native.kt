@@ -11,7 +11,7 @@ object Native {
     }
 
     /** Starts the engine; returns an opaque handle. `dataDir` holds partial files and the saved list. */
-    @JvmStatic external fun engineStart(dataDir: String, guid: ByteArray, name: String): Long
+    @JvmStatic external fun engineStart(dataHome: String, guid: ByteArray, name: String): Long
 
     @JvmStatic external fun engineStop(engine: Long)
 
