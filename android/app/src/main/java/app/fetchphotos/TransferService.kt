@@ -55,6 +55,8 @@ data class ViewState(
     val total: Int = 0,
     val items: List<Item> = emptyList(),
     val version: Long = 0,
+    val printStatus: String = "",
+    val printBusy: Boolean = false,
 )
 
 /**
@@ -92,6 +94,8 @@ class TransferService : Service(), CameraNetwork.Listener {
     private val logLines = ArrayDeque<String>()
     private lateinit var prefs: Prefs
     private lateinit var net: CameraNetwork
+    private lateinit var printerNet: CameraNetwork
+    private var wasPrinting = false
     private var engine = 0L
     private var itemsVersion = -1L
     private var lastSsid: String? = null
@@ -112,6 +116,7 @@ class TransferService : Service(), CameraNetwork.Listener {
         super.onCreate()
         prefs = Prefs(this)
         net = CameraNetwork(this)
+        printerNet = CameraNetwork(this, "印表機")
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "傳輸", NotificationManager.IMPORTANCE_LOW))
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
@@ -154,6 +159,7 @@ class TransferService : Service(), CameraNetwork.Listener {
     override fun onDestroy() {
         main.removeCallbacks(poller)
         net.release()
+        printerNet.release()
         releaseLocks(all = true)
         val e = engine
         engine = 0
@@ -239,6 +245,49 @@ class TransferService : Service(), CameraNetwork.Listener {
         })
     }
 
+    /**
+     * Prints these photos (copies in this app's storage) on the SELPHY: leaves the
+     * camera's Wi-Fi, joins the printer's, and lets the engine print them one by one.
+     */
+    fun print(files: List<Pair<String, String>>, paper: String, ssid: String, password: String) {
+        if (files.isEmpty()) return
+        goForeground()
+        dispatch(msg("print") {
+            put("paper", paper)
+            put("files", JSONArray(files.map { (path, name) -> JSONObject().put("path", path).put("name", name) }))
+        })
+        if (view.busy) return // the engine refuses while downloading
+        lastSsid = null
+        net.release()
+        dispatch(msg("network") { put("ready", false) })
+        if (printerNet.network != null) return
+        printerNet.requestBySsid(ssid, password, object : CameraNetwork.Listener {
+            override fun onNetworkReady(network: Network) {
+                main.post {
+                    log("printer Wi-Fi ready")
+                    dispatch(msg("printerNetwork") { put("ready", true) })
+                }
+            }
+
+            override fun onNetworkFailed(reason: String) {
+                main.post {
+                    log("printer Wi-Fi failed: $reason")
+                    dispatch(msg("printerNetwork") { put("ready", false) })
+                    dispatch(msg("cancelPrint"))
+                }
+            }
+
+            override fun onNetworkLost() {
+                main.post {
+                    log("printer Wi-Fi lost")
+                    dispatch(msg("printerNetwork") { put("ready", false) })
+                }
+            }
+        })
+    }
+
+    fun cancelPrint() = dispatch(msg("cancelPrint"))
+
     fun download(handles: Collection<Int>) {
         if (handles.isEmpty()) return
         goForeground()
@@ -295,12 +344,20 @@ class TransferService : Service(), CameraNetwork.Listener {
             total = o.optInt("total"),
             items = items,
             version = o.optLong("version"),
+            printStatus = o.optJSONObject("print")?.optString("status").orEmpty(),
+            printBusy = o.optJSONObject("print")?.optBoolean("busy") == true,
         )
         val changed = next != view
         view = next
         saveFinished(o.optJSONArray("finished"))
-        if (next.busy) acquireLocks() else releaseLocks(all = false)
-        val text = next.progress.ifEmpty { next.status }
+        if (next.busy || next.printBusy) acquireLocks() else releaseLocks(all = false)
+        if (wasPrinting && !next.printBusy) {
+            // Done printing: leave the printer's Wi-Fi so the phone gets its usual network back.
+            printerNet.release()
+            dispatch(msg("printerNetwork") { put("ready", false) })
+        }
+        wasPrinting = next.printBusy
+        val text = if (next.printBusy) next.printStatus else next.progress.ifEmpty { next.status }
         if (text != lastNotified) {
             lastNotified = text
             notifyText(text)

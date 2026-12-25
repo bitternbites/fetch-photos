@@ -10,6 +10,7 @@
 //! the list the user is looking at, which the app reports with `UiMsg::Visible`.
 
 use serde::{Deserialize, Serialize};
+use crate::print_image::Paper;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_ATTEMPTS: u32 = 8;
@@ -230,6 +231,46 @@ fn same_group(s: &GroupSettings, a: Option<&Entry>, a_hash: Option<u64>, b: Opti
     }
 }
 
+/// A photo to print: a file the app copied into its own storage, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintFile {
+    pub path: String,
+    pub name: String,
+}
+
+/// Where a print job is, as the print executor reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintStage {
+    Preparing,
+    Connecting,
+    RemoveSheet,
+    Sending(u8),
+    Printing,
+}
+
+pub const MAX_PRINT_ATTEMPTS: u32 = 3;
+pub const PRINT_RETRY_MS: u64 = 3_000;
+
+/// Printing on the SELPHY: photos are printed one at a time, in order.
+#[derive(Debug, Clone, Default)]
+pub struct PrintQueue {
+    pub queue: VecDeque<PrintFile>,
+    /// The photo being printed, and how many tries it has had.
+    pub active: Option<(PrintFile, u32)>,
+    pub paper: Paper,
+    /// The phone is on the printer's Wi-Fi.
+    pub printer_ready: bool,
+    pub inflight: Option<u64>,
+    pub waiting_retry: Option<u64>,
+    /// A batch is running (from the first Print until the queue is empty).
+    pub open: bool,
+    pub ok: u32,
+    pub failed: u32,
+    pub status: String,
+    pub last_failure: String,
+}
+
 /// Messages the app sends (JSON with a "type" field).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -257,6 +298,18 @@ pub enum UiMsg {
     },
     /// How to group neighbouring shots.
     Grouping(GroupSettings),
+    /// Print these photos on the SELPHY. Ends the camera connection first, since the
+    /// phone has to join the printer's Wi-Fi.
+    Print {
+        files: Vec<PrintFile>,
+        #[serde(default)]
+        paper: Paper,
+    },
+    /// The printer's Wi-Fi became usable or was lost.
+    PrinterNetwork {
+        ready: bool,
+    },
+    CancelPrint,
     /// Every Lightcraft export currently in the gallery.
     Edited {
         photos: Vec<EditedPhoto>,
@@ -291,12 +344,18 @@ pub enum Msg {
     ChunkFailed { op: u64, handle: u32, error: String, link_lost: bool },
     RetryDue { token: u64 },
     NetworkTimeout { token: u64 },
+    PrintStage { op: u64, stage: PrintStage },
+    Printed { op: u64 },
+    /// `retry`: the printer could not be reached, so trying again may help.
+    PrintFailed { op: u64, error: String, retry: bool },
+    PrintRetryDue { token: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Timer {
     Retry(u64),
     NetworkTimeout(u64),
+    PrintRetry(u64),
 }
 
 impl Timer {
@@ -304,6 +363,7 @@ impl Timer {
         match self {
             Timer::Retry(token) => Msg::RetryDue { token },
             Timer::NetworkTimeout(token) => Msg::NetworkTimeout { token },
+            Timer::PrintRetry(token) => Msg::PrintRetryDue { token },
         }
     }
 }
@@ -320,6 +380,10 @@ pub enum Cmd {
     /// Read the next chunk of `entry`, appending to its partial file.
     Read { op: u64, entry: Entry },
     After { ms: u64, timer: Timer },
+    /// Prepare and print one photo (runs on its own thread, not the camera's).
+    Print { op: u64, file: PrintFile, paper: Paper },
+    /// Stop the print in progress, if it has not started printing yet.
+    CancelPrint,
     PersistSaved { key: String },
 }
 
@@ -352,6 +416,7 @@ pub struct Model {
     /// Thumbnail fingerprints, for grouping.
     pub hashes: HashMap<u32, u64>,
     pub grouping: GroupSettings,
+    pub print: PrintQueue,
     pub thumb_failed: HashSet<u32>,
     pub list_wanted: bool,
     pub queue: VecDeque<u32>,
@@ -611,6 +676,53 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             }
         }
 
+        Msg::PrintStage { op, stage } => {
+            if m.print.inflight == Some(op) {
+                let name = m.print.active.as_ref().map(|(f, _)| f.name.clone()).unwrap_or_default();
+                let left = m.print.queue.len();
+                let more = if left > 0 { format!("（還有 {left} 張）") } else { String::new() };
+                m.print.status = match stage {
+                    PrintStage::Preparing => format!("準備 {name}…{more}"),
+                    PrintStage::Connecting => "連線印表機…".into(),
+                    PrintStage::RemoveSheet => "請拿走印表機上一張印好的相紙".into(),
+                    PrintStage::Sending(p) => format!("傳送 {name} {p}%{more}"),
+                    PrintStage::Printing => format!("正在印 {name}…{more}"),
+                };
+            }
+        }
+        Msg::Printed { op } => {
+            if m.print.inflight == Some(op) {
+                m.print.inflight = None;
+                m.print.active = None;
+                m.print.ok += 1;
+            }
+        }
+        Msg::PrintFailed { op, error, retry } => {
+            if m.print.inflight == Some(op) {
+                m.print.inflight = None;
+                let Some((file, attempt)) = m.print.active.take() else { return cmds };
+                if retry && attempt + 1 < MAX_PRINT_ATTEMPTS {
+                    m.print.status = format!("{error}，{} 秒後重試…", PRINT_RETRY_MS / 1000);
+                    m.print.active = Some((file, attempt + 1));
+                    let t = m.token();
+                    m.print.waiting_retry = Some(t);
+                    cmds.push(Cmd::After { ms: PRINT_RETRY_MS, timer: Timer::PrintRetry(t) });
+                } else {
+                    m.print.failed += 1;
+                    m.print.last_failure = format!("{}：{error}", file.name);
+                    if !retry {
+                        // A printer error stops the batch: the printer needs attention.
+                        m.print.failed += m.print.queue.len() as u32;
+                        m.print.queue.clear();
+                    }
+                }
+            }
+        }
+        Msg::PrintRetryDue { token } => {
+            if m.print.waiting_retry == Some(token) {
+                m.print.waiting_retry = None;
+            }
+        }
         Msg::RetryDue { token } => {
             if m.waiting_retry == Some(token) {
                 m.waiting_retry = None;
@@ -633,7 +745,37 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
         }
     }
     cmds.extend(schedule(m));
+    cmds.extend(schedule_print(m));
     cmds
+}
+
+/// Starts the next print when the printer is reachable and nothing is printing.
+pub fn schedule_print(m: &mut Model) -> Vec<Cmd> {
+    if m.print.inflight.is_some() || m.print.waiting_retry.is_some() || !m.print.open {
+        return Vec::new();
+    }
+    if m.print.active.is_none() {
+        if let Some(f) = m.print.queue.pop_front() {
+            m.print.active = Some((f, 0));
+        }
+    }
+    let Some((file, _)) = m.print.active.clone() else {
+        m.print.open = false;
+        m.print.status = if m.print.failed == 0 {
+            format!("列印完成：{} 張", m.print.ok)
+        } else {
+            format!("列印結束：成功 {} 張，失敗 {} 張。{}", m.print.ok, m.print.failed, m.print.last_failure)
+        };
+        return Vec::new();
+    };
+    if !m.print.printer_ready {
+        m.print.status = "請連上印表機的 Wi-Fi…".into();
+        return Vec::new();
+    }
+    m.next_op += 1;
+    let op = m.next_op;
+    m.print.inflight = Some(op);
+    vec![Cmd::Print { op, file, paper: m.print.paper }]
 }
 
 fn update_ui(m: &mut Model, ui: UiMsg, cmds: &mut Vec<Cmd>) {
@@ -716,6 +858,44 @@ fn update_ui(m: &mut Model, ui: UiMsg, cmds: &mut Vec<Cmd>) {
         }
         UiMsg::Visible { from, to } => {
             m.visible = (from, to.max(from));
+        }
+        UiMsg::Print { files, paper } => {
+            if m.busy() {
+                m.print.status = "照片還在下載，下載完再列印".into();
+                return;
+            }
+            if files.is_empty() {
+                return;
+            }
+            // The phone leaves the camera's Wi-Fi for the printer's.
+            m.want_online = false;
+            m.list_wanted = false;
+            m.waiting_retry = None;
+            m.network_wait = None;
+            m.drop_link(cmds);
+            if !m.print.open {
+                m.print.open = true;
+                m.print.ok = 0;
+                m.print.failed = 0;
+                m.print.last_failure.clear();
+            }
+            m.print.paper = paper;
+            m.print.queue.extend(files);
+            m.print.status = "準備列印…".into();
+        }
+        UiMsg::PrinterNetwork { ready } => {
+            m.print.printer_ready = ready;
+        }
+        UiMsg::CancelPrint => {
+            let left = m.print.queue.len();
+            m.print.queue.clear();
+            m.print.waiting_retry = None;
+            if m.print.inflight.is_some() {
+                cmds.push(Cmd::CancelPrint);
+            } else {
+                m.print.active = None;
+            }
+            m.print.status = format!("已取消列印{}", if left > 0 { format!("，{left} 張沒印") } else { String::new() });
         }
         UiMsg::Grouping(g) => {
             m.grouping = g;
@@ -851,6 +1031,18 @@ pub struct View<'a> {
     /// Every position in the list; present only when it changed since the app's version.
     pub items: Option<Vec<ItemView<'a>>>,
     pub finished: &'a [Finished],
+    pub print: PrintView<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintView<'a> {
+    pub status: &'a str,
+    /// A batch is running; the app keeps the printer's Wi-Fi while it is.
+    pub busy: bool,
+    pub queued: usize,
+    pub ok: u32,
+    pub failed: u32,
 }
 
 pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
@@ -907,6 +1099,13 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
         items_version: m.items_version,
         items,
         finished: &m.finished,
+        print: PrintView {
+            status: &m.print.status,
+            busy: m.print.open,
+            queued: m.print.queue.len() + m.print.active.is_some() as usize,
+            ok: m.print.ok,
+            failed: m.print.failed,
+        },
     }
 }
 
@@ -1187,6 +1386,70 @@ mod tests {
         assert_eq!(group_ids(&m), vec![0, 0]);
         update(&mut m, Msg::Ui(UiMsg::Grouping(GroupSettings { enabled: false, ..GroupSettings::default() })));
         assert_eq!(group_ids(&m), vec![0, 1]);
+    }
+
+    fn pf(name: &str) -> PrintFile {
+        PrintFile { path: format!("/tmp/{name}"), name: name.into() }
+    }
+
+    fn print_op(c: &[Cmd]) -> (u64, String) {
+        c.iter()
+            .find_map(|c| if let Cmd::Print { op, file, .. } = c { Some((*op, file.name.clone())) } else { None })
+            .expect("expected Print")
+    }
+
+    #[test]
+    fn prints_in_order_after_leaving_the_camera() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let msg: UiMsg = serde_json::from_str(
+            r#"{"type":"print","paper":"square","files":[{"path":"/tmp/a.jpg","name":"a.jpg"},{"path":"/tmp/b.jpg","name":"b.jpg"}]}"#,
+        )
+        .unwrap();
+        let c = update(&mut m, Msg::Ui(msg));
+        assert!(c.contains(&Cmd::Close), "the camera link is closed: {c:?}");
+        assert!(!m.want_online);
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Print { .. })), "waits for the printer's Wi-Fi");
+        let c = update(&mut m, Msg::Ui(UiMsg::PrinterNetwork { ready: true }));
+        let (op, name) = print_op(&c);
+        assert_eq!(name, "a.jpg");
+        assert!(matches!(c[0], Cmd::Print { paper: Paper::Square, .. }));
+        update(&mut m, Msg::PrintStage { op, stage: PrintStage::Sending(40) });
+        assert!(m.print.status.contains("40%") && m.print.status.contains("還有 1 張"), "{}", m.print.status);
+        let c = update(&mut m, Msg::Printed { op });
+        let (op, name) = print_op(&c);
+        assert_eq!(name, "b.jpg");
+        update(&mut m, Msg::Printed { op });
+        assert_eq!(m.print.status, "列印完成：2 張");
+        assert!(!view(&m, 0).print.busy);
+    }
+
+    #[test]
+    fn retries_an_unreachable_printer_then_stops_on_a_printer_error() {
+        let mut m = Model::new(HashSet::new());
+        update(&mut m, Msg::Ui(UiMsg::PrinterNetwork { ready: true }));
+        let c = update(&mut m, Msg::Ui(UiMsg::Print { files: vec![pf("a.jpg"), pf("b.jpg"), pf("c.jpg")], paper: Paper::Card }));
+        let (op, _) = print_op(&c);
+        let c = update(&mut m, Msg::PrintFailed { op, error: "找不到印表機".into(), retry: true });
+        let Some(Cmd::After { timer: Timer::PrintRetry(t), .. }) = c.first().cloned() else { panic!("{c:?}") };
+        let c = update(&mut m, Msg::PrintRetryDue { token: t });
+        let (op, name) = print_op(&c);
+        assert_eq!(name, "a.jpg", "the same photo again");
+        let c = update(&mut m, Msg::PrintFailed { op, error: "印表機錯誤 0xFF0001".into(), retry: false });
+        assert!(c.is_empty());
+        assert_eq!((m.print.ok, m.print.failed), (0, 3));
+        assert!(m.print.status.contains("a.jpg：印表機錯誤"), "{}", m.print.status);
+    }
+
+    #[test]
+    fn no_printing_during_downloads() {
+        let mut m = connected_model();
+        settle(&mut m);
+        update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        let c = update(&mut m, Msg::Ui(UiMsg::Print { files: vec![pf("a.jpg")], paper: Paper::Card }));
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Close | Cmd::Print { .. })));
+        assert!(m.print.status.contains("下載完再列印"));
+        assert!(m.want_online);
     }
 
     #[test]

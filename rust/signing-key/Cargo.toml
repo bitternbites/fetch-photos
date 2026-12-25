@@ -3,6 +3,7 @@ name = "signing-key"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "Derives fetch-photos' fixed APK signing key and certificate from a 32-byte seed"
 
 [dependencies]

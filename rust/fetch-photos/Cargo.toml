@@ -2,8 +2,8 @@
 name = "fetch-photos"
 version = "0.1.0"
 edition = "2021"
-description = "PTP/IP client for pulling photos from a Sony ZV-E10 over Wi-Fi"
-license = "MIT"
+description = "Pulls photos from a Sony ZV-E10 over Wi-Fi and prints them on a Canon SELPHY QX20"
+license = "MIT OR Apache-2.0"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -14,7 +14,7 @@ path = "src/bin/cli.rs"
 
 [dependencies]
 deku = "0.21.0"
-jpeg-decoder = { version = "0.3.2", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

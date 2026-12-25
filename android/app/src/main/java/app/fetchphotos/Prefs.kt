@@ -15,6 +15,20 @@ class Prefs(context: Context) {
         get() = sp.getString("password", "") ?: ""
         set(v) = sp.edit().putString("password", v).apply()
 
+    /** The SELPHY's own Wi-Fi (QX20-xxxx) and its password from the label in the cassette door. */
+    var printerSsid: String
+        get() = sp.getString("printerSsid", "") ?: ""
+        set(v) = sp.edit().putString("printerSsid", v).apply()
+
+    var printerPassword: String
+        get() = sp.getString("printerPassword", "") ?: ""
+        set(v) = sp.edit().putString("printerPassword", v).apply()
+
+    /** "card" or "square". */
+    var paper: String
+        get() = sp.getString("paper", "card") ?: "card"
+        set(v) = sp.edit().putString("paper", v).apply()
+
     /** Group neighbouring shots in the grid. */
     var groupEnabled: Boolean
         get() = sp.getBoolean("groupEnabled", true)

@@ -4,7 +4,10 @@
 
 use crate::camera::{Camera, Options};
 use crate::core::{self, Cmd, Entry, Model, Msg, UiMsg};
+use crate::print_image;
 use crate::ptpip::{Error, PTPIP_PORT};
+use crate::selphy::{self, PrinterOptions};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +28,7 @@ pub struct Config {
     pub timeout: Duration,
     /// Multiplies every timer; tests use a small value.
     pub timer_scale: f64,
+    pub printer: PrinterOptions,
 }
 
 impl Config {
@@ -36,6 +40,7 @@ impl Config {
             port: PTPIP_PORT,
             timeout: Duration::from_secs(20),
             timer_scale: 1.0,
+            printer: PrinterOptions::default(),
         }
     }
 }
@@ -83,12 +88,17 @@ impl Engine {
         let exec = Executor { camera: None, config: config.clone(), tx: tx.clone(), thumbs: thumbs.clone(), log: log.clone() };
         let exec_thread = std::thread::Builder::new().name("fetch-photos-camera".into()).spawn(move || exec.run(crx)).ok();
 
+        let (ptx, prx) = channel::<Cmd>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let printer = PrintExecutor { options: config.printer.clone(), tx: tx.clone(), log: log.clone(), cancel: cancel.clone() };
+        let print_thread = std::thread::Builder::new().name("fetch-photos-print".into()).spawn(move || printer.run(prx)).ok();
+
         let m2 = model.clone();
         let log2 = log.clone();
         let tx2 = tx.clone();
         let loop_thread = std::thread::Builder::new()
             .name("fetch-photos-update".into())
-            .spawn(move || run_loop(rx, ctx, tx2, m2, log2, config, exec_thread))
+            .spawn(move || run_loop(rx, ctx, tx2, m2, log2, config, exec_thread, Printing { tx: ptx, cancel, thread: print_thread }))
             .ok();
         Engine { tx, model, thumbs, log, loop_thread }
     }
@@ -139,20 +149,25 @@ fn run_loop(
     log: Log,
     config: Config,
     exec_thread: Option<JoinHandle<()>>,
+    printing: Printing,
 ) {
     while let Ok(ev) = rx.recv() {
         let msg = match ev {
             Event::Msg(m) => m,
             Event::Shutdown => break,
         };
-        let (cmds, status) = {
+        let (cmds, status, print_status) = {
             let mut m = guard(&model);
             let before = m.status.clone();
+            let print_before = m.print.status.clone();
             let cmds = core::update(&mut m, msg);
-            (cmds, (m.status != before).then(|| m.status.clone()))
+            (cmds, (m.status != before).then(|| m.status.clone()), (m.print.status != print_before).then(|| m.print.status.clone()))
         };
         if let Some(s) = status {
             push_log(&log, format!("status: {s}"));
+        }
+        if let Some(s) = print_status {
+            push_log(&log, format!("print: {s}"));
         }
         for c in cmds {
             match c {
@@ -169,16 +184,93 @@ fn run_loop(
                         let _ = writeln!(f, "{key}");
                     }
                 }
+                Cmd::CancelPrint => printing.cancel.store(true, Ordering::Relaxed),
+                c @ Cmd::Print { .. } => {
+                    printing.cancel.store(false, Ordering::Relaxed);
+                    let _ = printing.tx.send(c);
+                }
                 other => {
                     let _ = ctx.send(other);
                 }
             }
         }
     }
+    printing.cancel.store(true, Ordering::Relaxed);
+    drop(printing.tx);
+    if let Some(t) = printing.thread {
+        let _ = t.join();
+    }
     let _ = ctx.send(Cmd::Close);
     drop(ctx);
     if let Some(t) = exec_thread {
         let _ = t.join();
+    }
+}
+
+/// The print thread's handle in the update loop.
+struct Printing {
+    tx: Sender<Cmd>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Prepares and prints photos on the SELPHY, one at a time, on its own thread so a
+/// minute-long print never holds up the camera.
+struct PrintExecutor {
+    options: PrinterOptions,
+    tx: Sender<Event>,
+    log: Log,
+    cancel: Arc<AtomicBool>,
+}
+
+impl PrintExecutor {
+    fn send(&self, m: Msg) {
+        let _ = self.tx.send(Event::Msg(m));
+    }
+
+    fn run(self, rx: Receiver<Cmd>) {
+        while let Ok(cmd) = rx.recv() {
+            if let Cmd::Print { op, file, paper } = cmd {
+                self.print(op, &file, paper);
+            }
+        }
+    }
+
+    fn print(&self, op: u64, file: &core::PrintFile, paper: print_image::Paper) {
+        use core::PrintStage;
+        self.send(Msg::PrintStage { op, stage: PrintStage::Preparing });
+        let jpeg = match fs::read(&file.path).map_err(|e| e.to_string()).and_then(|b| print_image::prepare(&b, paper).map_err(|e| e.to_string())) {
+            Ok(j) => j,
+            Err(error) => {
+                push_log(&self.log, format!("print {}: {error}", file.name));
+                return self.send(Msg::PrintFailed { op, error, retry: false });
+            }
+        };
+        let mut progress = |s: selphy::Stage| {
+            let stage = match s {
+                selphy::Stage::Connecting => PrintStage::Connecting,
+                selphy::Stage::RemoveSheet => PrintStage::RemoveSheet,
+                selphy::Stage::Sending(p) => PrintStage::Sending(p),
+                selphy::Stage::Printing => PrintStage::Printing,
+            };
+            self.send(Msg::PrintStage { op, stage });
+        };
+        match selphy::print_jpeg(&self.options, &jpeg, paper, &self.cancel, &mut progress) {
+            Ok(model) => {
+                push_log(&self.log, format!("printed {} on {model}", file.name));
+                let _ = fs::remove_file(&file.path);
+                self.send(Msg::Printed { op });
+            }
+            Err(e) => {
+                push_log(&self.log, format!("print {} failed: {e:?}", file.name));
+                let retry = e.retryable();
+                let error = e.to_string();
+                if matches!(e, selphy::PrintError::Cancelled) {
+                    let _ = fs::remove_file(&file.path);
+                }
+                self.send(Msg::PrintFailed { op, error, retry });
+            }
+        }
     }
 }
 
@@ -244,7 +336,7 @@ impl Executor {
                 Cmd::Info { op, handles } => self.info(op, handles),
                 Cmd::Thumb { op, handle } => self.thumb(op, handle),
                 Cmd::Read { op, entry } => self.read(op, &entry),
-                Cmd::After { .. } | Cmd::PersistSaved { .. } => {}
+                Cmd::After { .. } | Cmd::PersistSaved { .. } | Cmd::Print { .. } | Cmd::CancelPrint => {}
             }
             self.drain_camera_log();
         }

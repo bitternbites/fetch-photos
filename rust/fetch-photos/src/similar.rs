@@ -36,21 +36,8 @@ pub fn dhash_gray(pixels: &[u8], width: usize, height: usize) -> Option<u64> {
 
 /// Fingerprint of a JPEG thumbnail; None if it cannot be decoded.
 pub fn thumb_hash(jpeg: &[u8]) -> Option<u64> {
-    use jpeg_decoder::{Decoder, PixelFormat};
-    let mut d = Decoder::new(jpeg);
-    let pixels = d.decode().ok()?;
-    let info = d.info()?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    let gray: Vec<u8> = match info.pixel_format {
-        PixelFormat::L8 => pixels,
-        PixelFormat::L16 => pixels.chunks_exact(2).map(|c| c[0]).collect(),
-        PixelFormat::RGB24 => pixels
-            .chunks_exact(3)
-            .map(|c| ((c[0] as u32 * 299 + c[1] as u32 * 587 + c[2] as u32 * 114) / 1000) as u8)
-            .collect(),
-        PixelFormat::CMYK32 => pixels.chunks_exact(4).map(|c| 255 - c[3]).collect(),
-    };
-    dhash_gray(&gray, w, h)
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.to_luma8();
+    dhash_gray(img.as_raw(), img.width() as usize, img.height() as usize)
 }
 
 #[cfg(test)]

@@ -3,6 +3,8 @@
 pub mod camera;
 pub mod core;
 pub mod runtime;
+pub mod print_image;
+pub mod selphy;
 pub mod similar;
 pub mod ptp;
 pub mod ptpip;
