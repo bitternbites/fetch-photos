@@ -20,17 +20,24 @@ In the app, tap **掃描相機 QR Code** (scan camera QR code) and point it at t
 
 The file list loads page by page: only object handles are fetched up front; file details and thumbnails load for the part of the grid on screen.
 
-Tap thumbnails to select, then **下載** (download). Files land in the gallery under `DCIM/ZVE10`.
+Tap thumbnails to select, or long-press one and drag across the grid to select many, as in Google Photos: every cell between the first and the one under your finger is selected (a group cell selects its whole group), dragging back unselects, and the grid scrolls near the top and bottom edges. Then tap **下載** (download). Files land in the gallery under `DCIM/ZVE10`. The grid shows thumbnails only, without file names.
 
 | Badge | Meaning |
 | --- | --- |
 | 排隊中 | Queued or downloading |
 | 已存 | Already saved to the gallery |
 | 已修圖 | A Lightcraft export of this photo is in the gallery |
+| 無法刪除 | The camera refused to delete this file |
 
 Downloads run in a foreground service. A dropped link reconnects and resumes from the last chunk (up to 8 attempts); a file the camera refuses fails at once with the camera's response code in the status and log.
 
-### 3. Group bursts
+### 3. Delete from the camera
+
+With photos selected, **從相機刪除** (delete from camera) removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line that starts `Camera reads by` ends with `deletes true` or `deletes false`); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **無法刪除**.
+
+On a real ZV-E10 (first generation) in smartphone mode, the camera does not offer `DeleteObject`, so the button stays off and the app says so (tested 2026-12-25). Delete those photos on the camera itself.
+
+### 4. Group bursts
 
 The grid stays one continuous grid: a group takes a single cell, its newest photo with a **+N** badge. Tap the cell to open the group, where **選這組** (select group) selects all of it; Back returns to the grid. Time decides the groups first, thumbnails second:
 
@@ -47,11 +54,11 @@ Similarity is a 64-bit dHash of the camera's thumbnail, compared by Hamming dist
 | Burst gap | 2.0 s | 0.5–10 s; shots this close are one burst |
 | Scene change | Normal | Loose (≤ 16 bits), Normal (≤ 11 bits), Strict (≤ 7 bits) |
 
-### 4. Lightcraft edits
+### 5. Lightcraft edits
 
 With photo access granted, the app reads gallery images saved by [Lightcraft](https://f-droid.org/packages/io.github.artcraftandroid.lightcraft/) and matches them to camera files by EXIF capture time and camera model, falling back to the file name stem. Exports made with metadata turned off, or edits never exported, cannot be matched.
 
-### 5. Print on a SELPHY QX20
+### 6. Print on a SELPHY QX20
 
 **列印** (print) prints photos straight to a Canon SELPHY QX20 over its own Wi-Fi, without SELPHY Photo Layout.
 
@@ -66,7 +73,7 @@ With photo access granted, the app reads gallery images saved by [Lightcraft](ht
 
 Photos are turned upright from EXIF, center-cropped to fill the paper, and printed borderless and glossy. Square paper has printed on a real QX20; card paper has only been tested against the fake printer so far. An ARW prints from its largest embedded JPEG preview. A printer that does not answer is retried twice; a printer error stops the batch, since the printer then needs a power cycle. Printing is refused while a download is running.
 
-### 6. Logs
+### 7. Logs
 
 **記錄** (log) shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
 

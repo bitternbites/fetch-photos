@@ -157,11 +157,15 @@ impl Camera {
         }
         if let Some(d) = &cam.device_info {
             let has = |o: u16| d.operations.is_empty() || d.supports(o);
+            // The user reads this line to learn whether the camera lets the
+            // app delete photos.
             info!(
-                "Camera reads by large object {}, partial object {}, whole object {}",
+                "Camera reads by large object {}, partial object {}, whole object {}, \
+                 and deletes {}",
                 has(op::SDIO_GET_PARTIAL_LARGE_OBJECT),
                 has(op::GET_PARTIAL_OBJECT),
-                has(op::GET_OBJECT)
+                has(op::GET_OBJECT),
+                d.supports(op::DELETE_OBJECT)
             );
             if !has(op::SDIO_GET_PARTIAL_LARGE_OBJECT) {
                 cam.read_method = ReadMethod::PartialObject;
@@ -247,6 +251,39 @@ impl Camera {
             }
         }
         Ok(out)
+    }
+
+    /// Tells whether the camera lists DeleteObject in this session. Sony's
+    /// smartphone mode on the ZV-E10 leaves it out, and then `delete` never
+    /// sends anything to the camera.
+    pub fn can_delete(&self) -> bool {
+        self.device_info
+            .as_ref()
+            .is_some_and(|d| d.supports(op::DELETE_OBJECT))
+    }
+
+    /// Deletes one file on the card.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Response` when the camera refuses, or with the code for
+    /// an unsupported operation when `can_delete` is false.
+    pub fn delete(&mut self, handle: u32) -> Result<()> {
+        if !self.can_delete() {
+            return Err(Error::Response {
+                op: op::DELETE_OBJECT,
+                code: rc::OPERATION_NOT_SUPPORTED,
+            });
+        }
+        let r = self.try_op(op::DELETE_OBJECT, &[handle, 0])?;
+        if r.ok() {
+            Ok(())
+        } else {
+            Err(Error::Response {
+                op: op::DELETE_OBJECT,
+                code: r.code,
+            })
+        }
     }
 
     pub fn object_info(&mut self, handle: u32) -> Result<ObjectInfo> {
