@@ -1,0 +1,25 @@
+[package]
+name = "fetch-photos"
+version = "0.1.0"
+edition = "2021"
+description = "PTP/IP client for pulling photos from a Sony ZV-E10 over Wi-Fi"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "fetch-photos-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
