@@ -188,6 +188,11 @@ impl UpdateLoop {
                 let before = m.status.clone();
                 let print_before = m.print.status.clone();
                 let cmds = core::update(&mut m, msg);
+                // The saved list is written before the lock is released, so
+                // whoever sees a file as saved can count on the list on disk.
+                if cmds.contains(&Cmd::PersistSaved) {
+                    save_saved(&self.config.data_home, &m.saved);
+                }
                 (
                     cmds,
                     (m.status != before).then(|| m.status.clone()),
@@ -212,10 +217,7 @@ impl UpdateLoop {
                                 let _ = tx.send(Event::Msg(timer.into_msg()));
                             });
                     }
-                    Cmd::PersistSaved => {
-                        let saved = guard(&self.model).saved.clone();
-                        save_saved(&self.config.data_home, &saved);
-                    }
+                    Cmd::PersistSaved => {}
                     Cmd::CancelPrint => self.printing.cancel.store(true, Ordering::Relaxed),
                     c @ Cmd::Print { .. } => {
                         self.printing.cancel.store(false, Ordering::Relaxed);
