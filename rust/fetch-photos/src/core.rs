@@ -10,7 +10,7 @@
 //! the list the user is looking at, which the app reports with `UiMsg::Visible`.
 
 use serde::{Deserialize, Serialize};
-use crate::print_image::Paper;
+use crate::print_image::{Layout, Paper};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_ATTEMPTS: u32 = 8;
@@ -232,11 +232,14 @@ fn same_group(s: &GroupSettings, a: Option<&Entry>, a_hash: Option<u64>, b: Opti
 }
 
 /// A photo to print: a file the app copied into its own storage, and its name.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintFile {
     pub path: String,
     pub name: String,
+    /// Whole photo on white (default) or filled and cropped, as set in the preview.
+    #[serde(default)]
+    pub layout: Layout,
 }
 
 /// Where a print job is, as the print executor reports it.
@@ -1495,7 +1498,7 @@ mod tests {
     }
 
     fn pf(name: &str) -> PrintFile {
-        PrintFile { path: format!("/tmp/{name}"), name: name.into() }
+        PrintFile { path: format!("/tmp/{name}"), name: name.into(), layout: Layout::Fit }
     }
 
     fn print_op(c: &[Cmd]) -> (u64, String) {

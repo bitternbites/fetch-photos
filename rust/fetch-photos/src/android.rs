@@ -98,3 +98,27 @@ pub extern "system" fn Java_app_fetchphotos_Native_parseCameraQr<'l>(mut env: JN
         None => std::ptr::null_mut(),
     }
 }
+
+/// The JPEG that would print for this photo, paper ("card"/"square") and layout JSON
+/// (`{"mode":"fit"}` or `{"mode":"fill","focusX":..,"focusY":..}`); null if it cannot be read.
+#[no_mangle]
+pub extern "system" fn Java_app_fetchphotos_Native_printPreview<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    path: JString<'l>,
+    paper: JString<'l>,
+    layout: JString<'l>,
+) -> jbyteArray {
+    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
+    let paper: String = env.get_string(&paper).map(|s| s.into()).unwrap_or_default();
+    let layout: String = env.get_string(&layout).map(|s| s.into()).unwrap_or_default();
+    let out = guard(None, || {
+        let paper: crate::print_image::Paper = serde_json::from_value(serde_json::Value::String(paper)).ok()?;
+        let layout: crate::print_image::Layout = serde_json::from_str(&layout).unwrap_or_default();
+        crate::print_image::preview::render_file(&path, paper, layout).ok()
+    });
+    match out {
+        Some(b) => env.byte_array_from_slice(&b).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}

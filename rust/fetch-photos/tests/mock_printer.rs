@@ -1,7 +1,7 @@
 //! End-to-end test against a fake SELPHY QX20 that speaks CPNP like the real one.
 
 use deku::{DekuContainerRead, DekuContainerWrite};
-use fetch_photos::print_image::{jpeg_size, prepare, Paper};
+use fetch_photos::print_image::{jpeg_size, prepare, Layout, Paper};
 use fetch_photos::selphy::{
     cmd, print_jpeg, request, Header, ImageSlice, JobControl, PrintError, PrinterOptions, Stage, StartJobReply, HEADER_LEN,
     IMAGE_SLICE_LEN, PAPER_PICK_WAIT,
@@ -167,7 +167,7 @@ fn printer(busy_first: bool, fail_with: Option<u32>) -> (PrinterOptions, thread:
 
 #[test]
 fn prints_a_photo_on_card_paper() {
-    let jpeg = prepare(&photo(), Paper::Card).unwrap();
+    let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
     assert_eq!(jpeg_size(&jpeg), Some((644, 826)));
     let (opts, server) = printer(true, None);
     let mut stages = Vec::new();
@@ -183,7 +183,7 @@ fn prints_a_photo_on_card_paper() {
 
 #[test]
 fn reports_a_printer_error() {
-    let jpeg = prepare(&photo(), Paper::Square).unwrap();
+    let jpeg = prepare(&photo(), Paper::Square, Layout::Fit).unwrap();
     let (opts, server) = printer(false, Some(0x00FF_0001));
     let err = print_jpeg(&opts, &jpeg, Paper::Square, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
     assert!(matches!(err, PrintError::Printer(0x00FF_0001)), "{err}");
@@ -200,7 +200,7 @@ fn no_printer_is_retryable() {
         timeout: Duration::from_millis(200),
         ..PrinterOptions::default()
     };
-    let jpeg = prepare(&photo(), Paper::Card).unwrap();
+    let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
     let err = print_jpeg(&opts, &jpeg, Paper::Card, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
     assert!(err.retryable(), "{err}");
 }
@@ -221,7 +221,7 @@ fn engine_prints_a_queued_photo() {
     let engine = Engine::start(config);
     engine.dispatch(UiMsg::PrinterNetwork { ready: true });
     engine.dispatch(UiMsg::Print {
-        files: vec![PrintFile { path: path.to_string_lossy().into_owned(), name: "a.jpg".into() }],
+        files: vec![PrintFile { path: path.to_string_lossy().into_owned(), name: "a.jpg".into(), layout: Layout::Fit }],
         paper: Paper::Card,
     });
     let start = Instant::now();

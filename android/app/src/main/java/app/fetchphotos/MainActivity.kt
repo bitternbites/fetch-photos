@@ -30,6 +30,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -98,6 +101,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONObject
 
@@ -125,6 +133,8 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private var showPrint by mutableStateOf(false)
     private var showDelete by mutableStateOf(false)
     private var deletePairs by mutableStateOf(true)
+    // Photos picked for printing, shown in the preview until printed or cancelled.
+    private var previewJobs by mutableStateOf<List<PrintJob>>(emptyList())
     private var printerSsid by mutableStateOf("")
     private var printerPassword by mutableStateOf("")
     private var paper by mutableStateOf("card")
@@ -343,6 +353,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         if (showGrouping) GroupingDialog()
         if (showPrint) PrintDialog()
         if (showDelete) DeleteDialog(snap)
+        if (previewJobs.isNotEmpty()) PrintPreview()
         if (showLog) {
             val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { "（沒有記錄）" } }
             AlertDialog(
@@ -703,9 +714,6 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     /** Copies the picked photos into this app's storage, then starts printing them. */
     private fun printPicked(uris: List<Uri>) {
-        val ssid = printerSsid.trim()
-        val pass = printerPassword
-        val paperNow = paper
         copier.execute {
             val dir = File(cacheDir, "print").apply { mkdirs() }
             val files = uris.mapIndexedNotNull { i, uri ->
@@ -713,12 +721,148 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     val name = displayName(uri) ?: "photo-$i.jpg"
                     val out = File(dir, "${System.currentTimeMillis()}-$i-${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
                     contentResolver.openInputStream(uri)!!.use { input -> out.outputStream().use { input.copyTo(it) } }
-                    out.absolutePath to name
+                    PrintJob(out.absolutePath, name)
                 }.getOrNull()
             }
-            runOnUiThread {
-                startForegroundService(Intent(this, TransferService::class.java))
-                service?.print(files, paperNow, ssid, pass)
+            // Show the preview first; printing starts from there.
+            runOnUiThread { if (files.isNotEmpty()) previewJobs = files }
+        }
+    }
+
+    private fun startPrinting(jobs: List<PrintJob>) {
+        startForegroundService(Intent(this, TransferService::class.java))
+        service?.print(jobs, paper, printerSsid.trim(), printerPassword)
+    }
+
+    /** Drops the copies of photos that were picked but not printed. */
+    private fun discardPreview() {
+        val jobs = previewJobs
+        previewJobs = emptyList()
+        copier.execute { jobs.forEach { File(it.path).delete() } }
+    }
+
+    /**
+     * Shows each picked photo exactly as it will print on the chosen paper. The whole
+     * photo on white is the default; "fill" crops to the paper, and dragging the
+     * preview moves the crop.
+     */
+    @Composable
+    private fun PrintPreview() {
+        var index by remember { mutableStateOf(0) }
+        val jobs = previewJobs
+        val i = index.coerceIn(0, jobs.lastIndex)
+        val job = jobs[i]
+        val (pw, ph) = if (paper == "square") 848 to 826 else 644 to 826
+        var bitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+        var failed by remember { mutableStateOf(false) }
+        LaunchedEffect(job, paper) {
+            delay(40) // let a drag settle
+            val bytes = withContext(Dispatchers.Default) {
+                Native.printPreview(job.path, paper, job.layoutJson().toString())
+            }
+            failed = bytes == null
+            bitmap = bytes?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+        }
+        fun update(j: PrintJob) {
+            previewJobs = previewJobs.toMutableList().also { it[i] = j }
+        }
+        Dialog(
+            onDismissRequest = { discardPreview() },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                Column(
+                    modifier = Modifier
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    // Material 3 full-screen dialog: close on the left, the action on the right,
+                    // at the top where it cannot be pushed off screen or under the system bars.
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { discardPreview() }) { Text("取消") }
+                        Text(
+                            if (jobs.size > 1) "列印預覽 ${i + 1}/${jobs.size}" else "列印預覽",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(onClick = {
+                            val toPrint = previewJobs
+                            previewJobs = emptyList()
+                            startPrinting(toPrint)
+                        }) { Text("列印 ${jobs.size} 張", maxLines = 1) }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((value, label) in listOf("card" to "卡片", "square" to "方形")) {
+                            FilterChip(
+                                selected = paper == value,
+                                onClick = { paper = value; prefs.paper = value },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(pw.toFloat() / ph)
+                                .border(1.dp, MaterialTheme.colorScheme.outline)
+                                .background(Color.White)
+                                .pointerInput(job.fill, i) {
+                                    if (!job.fill) return@pointerInput
+                                    detectDragGestures { change, amount ->
+                                        change.consume()
+                                        val cur = previewJobs.getOrNull(i) ?: return@detectDragGestures
+                                        update(
+                                            cur.copy(
+                                                focusX = (cur.focusX - amount.x / size.width).coerceIn(0f, 1f),
+                                                focusY = (cur.focusY - amount.y / size.height).coerceIn(0f, 1f),
+                                            ),
+                                        )
+                                    }
+                                },
+                        ) {
+                            bitmap?.let {
+                                Image(
+                                    bitmap = it.asImageBitmap(),
+                                    contentDescription = job.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            if (failed) {
+                                Text("讀不了這張照片", modifier = Modifier.align(Alignment.Center))
+                            }
+                        }
+                    }
+                    Text(job.name, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !job.fill, onClick = { update(job.copy(fill = false)) }, label = { Text("完整照片") })
+                        FilterChip(selected = job.fill, onClick = { update(job.copy(fill = true)) }, label = { Text("填滿裁切") })
+                        if (jobs.size > 1) {
+                            TextButton(onClick = {
+                                previewJobs = previewJobs.map { it.copy(fill = job.fill, focusX = 0.5f, focusY = 0.5f) }
+                            }) { Text("套用到全部") }
+                        }
+                    }
+                    Text(
+                        if (job.fill) "拖動預覽可以移動裁切位置。無邊框列印，四邊會再被切掉一點點。"
+                        else "照片保持原本比例，空白處印成白色。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (jobs.size > 1) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(enabled = i > 0, onClick = { index = i - 1 }) { Text("上一張") }
+                            TextButton(enabled = i < jobs.lastIndex, onClick = { index = i + 1 }) { Text("下一張") }
+                        }
+                    }
+                }
             }
         }
     }
@@ -742,7 +886,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         showPrint = false
                         pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
-                ) { Text("選照片列印") }
+                ) { Text("選照片預覽") }
             },
             dismissButton = { TextButton(onClick = { showPrint = false }) { Text("取消") } },
             title = { Text("用 SELPHY QX20 列印") },

@@ -239,7 +239,7 @@ impl PrintExecutor {
     fn print(&self, op: u64, file: &core::PrintFile, paper: print_image::Paper) {
         use core::PrintStage;
         self.send(Msg::PrintStage { op, stage: PrintStage::Preparing });
-        let jpeg = match fs::read(&file.path).map_err(|e| e.to_string()).and_then(|b| print_image::prepare(&b, paper).map_err(|e| e.to_string())) {
+        let jpeg = match fs::read(&file.path).map_err(|e| e.to_string()).and_then(|b| print_image::prepare(&b, paper, file.layout).map_err(|e| e.to_string())) {
             Ok(j) => j,
             Err(error) => {
                 push_log(&self.log, format!("print {}: {error}", file.name));

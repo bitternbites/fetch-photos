@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish this version as a GitHub release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -26,7 +31,10 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.publish }}" != "true" ]; then
+            echo "Releases are published only by a manual run with publish set."
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+          elif gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "v$version is already released: this build is not published."
             echo "PUBLISH=false" >> "$GITHUB_ENV"
           else

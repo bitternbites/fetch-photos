@@ -35,6 +35,8 @@ Downloads run in a foreground service. A dropped link reconnects and resumes fro
 
 With photos selected, **從相機刪除** (delete from camera) removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line `delete 0x100B=` shows it); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **無法刪除**.
 
+On a real ZV-E10 (first generation) in smartphone mode, the camera does not offer `DeleteObject`, so the button stays off and the app says so (tested 2026-12-25). Delete those photos on the camera itself.
+
 ### 4. Group bursts
 
 The grid stays one continuous grid: a group takes a single cell, its newest photo with a **+N** badge. Tap the cell to open the group, where **選這組** (select group) selects all of it; Back returns to the grid. Time decides the groups first, thumbnails second:
@@ -61,15 +63,16 @@ With photo access granted, the app reads gallery images saved by [Lightcraft](ht
 **列印** (print) prints photos straight to a Canon SELPHY QX20 over its own Wi-Fi, without SELPHY Photo Layout.
 
 1. Turn the printer on. It opens its own network, `QX20-xxxx`; the password is on the label inside the ink cassette door.
-2. Tap **列印**, enter that SSID and password once, pick the paper, then **選照片列印** (pick photos to print). The system photo picker shows downloaded photos and Lightcraft exports alike.
-3. The app ends the camera session, joins the printer's Wi-Fi, and prints the photos one by one. Take each sheet out when it is done: the next print waits for it.
+2. Tap **列印**, enter that SSID and password once, then **選照片預覽** (pick photos to preview). The system photo picker shows downloaded photos and Lightcraft exports alike.
+3. The preview shows each photo exactly as it will print, at the paper's proportions. **完整照片** (whole photo, the default) keeps the photo's own 3:2 and fills the rest with white; **填滿裁切** (fill and crop) covers the paper edge to edge, and dragging the preview moves the crop. **套用到全部** applies the choice to every photo.
+4. **列印** ends the camera session, joins the printer's Wi-Fi, and prints the photos one by one. Take each sheet out when it is done: the next print waits for it.
 
 | Paper | Printer code | Prepared JPEG |
 | --- | --- | --- |
-| 卡片 (card, 54 × 85 mm sticker) | 18 | 644 × 826, portrait; landscape photos are turned |
-| 方形 (square, 72 × 85 mm sticker) | 17 | 848 × 826 |
+| 卡片 (card, 54 × 85 mm sticker) | 18 | 644 × 826, portrait; landscape photos are turned; a 3:2 photo prints 551 × 826 |
+| 方形 (square, 72 × 85 mm sticker) | 17 | 848 × 826; a 3:2 photo prints 848 × 565 |
 
-Photos are turned upright from EXIF, center-cropped to fill the paper, and printed borderless and glossy. An ARW prints from its largest embedded JPEG preview. A printer that does not answer is retried twice; a printer error stops the batch, since the printer then needs a power cycle. Printing is refused while a download is running.
+Photos are turned upright from EXIF and printed borderless and glossy; the printer trims a sliver past each edge. Square paper has printed on a real QX20; card paper has only been tested against the fake printer so far. An ARW prints from its largest embedded JPEG preview. A printer that does not answer is retried twice; a printer error stops the batch, since the printer then needs a power cycle. Printing is refused while a download is running.
 
 ### 7. Logs
 
@@ -105,11 +108,11 @@ Versions follow [SemVer](https://semver.org/). The only source is `version` in `
 | Output | Value |
 | --- | --- |
 | Android `versionName` | `X.Y.Z` |
-| Android `versionCode` | `X × 1,000,000 + Y × 1,000 + Z` |
+| Android `versionCode` | `10,000 + X × 1,000,000 + Y × 1,000 + Z` (the 10,000 keeps 0.1.0 above earlier test builds) |
 | Release tag | `vX.Y.Z` |
 | APK | `fetch-photos-vX.Y.Z.apk` |
 
-CI publishes a release only when the tag does not exist yet, with notes from the matching section of `CHANGELOG.md`. Bump the version to release.
+Every push builds and tests the APK and keeps it as a workflow artifact. A release is published only by running the workflow by hand with **publish** set, and only if that version's tag does not exist yet; its notes come from the matching section of `CHANGELOG.md`.
 
 ### Signing
 
@@ -164,7 +167,6 @@ The camera and printer protocols are undocumented and were learned from public r
 ## Roadmap
 
 - Tune grouping thresholds on real bird bursts.
-- Test square paper on a real QX20.
 - Pick the sharpest frame of each group.
 
 ## License

@@ -15,7 +15,8 @@ val appVersionCode: Int = run {
         ?: error("version $appVersion is not SemVer")
     val (major, minor, patch) = m.destructured
     require(minor.toInt() < 1000 && patch.toInt() < 1000) { "minor and patch must be below 1000" }
-    major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+    // The 10,000 keeps 0.1.0 above the 0.2.0 to 0.6.0 test builds that were already installed.
+    10_000 + major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
 }
 
 val keystorePath: String? = System.getenv("FETCH_PHOTOS_KEYSTORE")
