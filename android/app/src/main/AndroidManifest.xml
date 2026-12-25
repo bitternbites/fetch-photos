@@ -32,6 +32,7 @@
         android:allowBackup="false"
         android:icon="@android:drawable/ic_menu_camera"
         android:label="Fetch Photos"
+        android:localeConfig="@xml/locales_config"
         android:theme="@style/Theme.FetchPhotos">
         <!-- Download the QR scanner module at install time instead of on first use. -->
         <meta-data

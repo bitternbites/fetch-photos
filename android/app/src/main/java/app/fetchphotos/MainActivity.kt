@@ -108,19 +108,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import org.json.JSONObject
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.res.stringResource
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /** What the screen shows; replaced as a whole whenever the service reports a change. */
 data class Snapshot(
-    val status: String = "尚未連線",
-    val progress: String = "",
+    val status: Words = Words("not_connected"),
+    val progress: Words = Words(),
     val connected: Boolean = false,
     val busy: Boolean = false,
     val items: List<Item> = emptyList(),
     val version: Int = 0,
-    val printStatus: String = "",
+    val printStatus: Words = Words(),
     val printBusy: Boolean = false,
     val canDelete: Boolean = false,
+    val preview: PreviewState? = null,
 )
+
+/** The photos the large view pages through, opened on `start`. */
+data class Viewer(val handles: List<Int>, val start: Int)
 
 class MainActivity : ComponentActivity(), TransferService.Listener {
     private var service: TransferService? = null
@@ -147,6 +167,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     }
     // The group shown on its own, by the handle of its first photo.
     private var openGroup by mutableStateOf<Int?>(null)
+    private var viewer by mutableStateOf<Viewer?>(null)
+    private var showHiddenList by mutableStateOf(false)
+    private var showHidden by mutableStateOf(false)
     private var ssidInput by mutableStateOf("")
     private var passInput by mutableStateOf("")
     private var scanMessage by mutableStateOf("")
@@ -205,19 +228,20 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             printStatus = v.printStatus,
             printBusy = v.printBusy,
             canDelete = v.canDelete,
+            preview = v.preview,
         )
-        // Drop selections of files that are now saved, queued, or gone from the camera.
-        val present = v.items.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }.toSet()
+        // Drop selections of files that are now queued or gone from the camera.
+        val present = v.items.filter(::pickable).map { it.handle }.toSet()
         if (selected.any { it !in present }) selected = selected intersect present
     }
 
     /** Puts the whole log on the clipboard, so it can be pasted into a message. */
     private fun copyLog(text: String) {
         getSystemService(android.content.ClipboardManager::class.java)
-            .setPrimaryClip(android.content.ClipData.newPlainText("Fetch Photos 記錄", text))
+            .setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.log_clip_label), text))
         // Android 13 and later show their own confirmation.
         if (Build.VERSION.SDK_INT < 33) {
-            android.widget.Toast.makeText(this, "已複製記錄", android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(this, getString(R.string.log_copied), android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -251,33 +275,40 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             .addOnSuccessListener { barcode ->
                 val json = barcode.rawValue?.let { Native.parseCameraQr(it) }
                 if (json == null) {
-                    scanMessage = "這不是相機的連線 QR Code"
+                    scanMessage = getString(R.string.scan_not_camera)
                     return@addOnSuccessListener
                 }
                 val o = JSONObject(json)
                 ssidInput = o.getString("ssid")
                 passInput = o.getString("password")
-                scanMessage = "已讀取 ${o.optString("model", "相機")} 的連線資料"
+                scanMessage = getString(R.string.scan_read, o.optString("model", getString(R.string.camera)))
                 connect(ssidInput, passInput, false)
             }
-            .addOnFailureListener { e -> scanMessage = "掃描失敗：${e.message ?: e}" }
+            .addOnFailureListener { e -> scanMessage = getString(R.string.scan_failed, e.message ?: e.toString()) }
     }
 
     private fun startDownload() {
         val s = service ?: return
         if (selected.isEmpty()) return
         startForegroundService(Intent(this, TransferService::class.java))
-        s.download(selected)
+        s.download(selectedNew())
         selected = emptySet()
     }
 
-    private fun toggle(handle: Int) {
-        selected = if (handle in selected) selected - handle else selected + handle
+    private fun toggle(item: Item) {
+        if (!pickable(item)) return
+        selected = if (item.handle in selected) selected - item.handle else selected + item.handle
+    }
+
+    /** The selected photos not in the gallery yet, the ones a download fetches. */
+    private fun selectedNew(): List<Int> {
+        val byHandle = snapshot.items.associateBy { it.handle }
+        return selected.filter { byHandle[it]?.saved == false }
     }
 
     private fun selectUnsaved() {
         val v = service?.view ?: return
-        selected = selected + v.items.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
+        selected = selected + v.items.filter { pickable(it) && !it.saved && !it.hidden }.map { it.handle }
     }
 
     private fun openBatterySettings() {
@@ -293,17 +324,18 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 TopAppBar(
                     title = { Text("Fetch Photos") },
                     actions = {
-                        TextButton(onClick = { showPrint = true }) { Text("列印") }
-                        TextButton(onClick = { showGrouping = true }) { Text("分組") }
-                        TextButton(onClick = { showLog = true }) { Text("記錄") }
-                        TextButton(onClick = { openBatterySettings() }) { Text("電池") }
+                        TextButton(onClick = { showPrint = true }) { Text(stringResource(R.string.action_print)) }
+                        TextButton(onClick = { showGrouping = true }) { Text(stringResource(R.string.action_grouping)) }
+                        TextButton(onClick = { showLog = true }) { Text(stringResource(R.string.action_log)) }
+                        TextButton(onClick = { openBatterySettings() }) { Text(stringResource(R.string.action_battery)) }
                     },
                 )
             },
             floatingActionButton = {
-                if (selected.isNotEmpty() && !snap.busy) {
+                val fresh = selectedNew().size
+                if (fresh > 0 && !snap.busy) {
                     ExtendedFloatingActionButton(onClick = { startDownload() }) {
-                        Text("下載 ${selected.size} 個")
+                        Text(stringResource(R.string.download_n, fresh))
                     }
                 }
             },
@@ -320,27 +352,41 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     ConnectForm()
                 } else {
                     if (selected.isEmpty()) {
+                        val hiddenCount = snap.items.count { it.hidden }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = { selectUnsaved() }) { Text("選未下載") }
-                            TextButton(onClick = { service?.refresh() }) { Text("重新整理") }
+                            FilledTonalButton(onClick = { selectUnsaved() }) { Text(stringResource(R.string.select_unsaved)) }
+                            TextButton(onClick = { service?.refresh() }) { Text(stringResource(R.string.refresh)) }
+                            if (hiddenCount > 0) {
+                                TextButton(onClick = { showHiddenList = true }) {
+                                    Text(stringResource(R.string.hidden_n, hiddenCount))
+                                }
+                            }
                         }
                         Text(
-                            "長按一張再拖曳，可以一次選很多張。",
+                            stringResource(R.string.hint_select),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
+                        val byHandle = snap.items.associateBy { it.handle }
+                        val allHidden = selected.all { byHandle[it]?.hidden == true }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("已選 ${selected.size} 個", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                            OutlinedButton(onClick = { selected = emptySet() }) { Text("清除選取") }
-                            TextButton(
-                                enabled = snap.canDelete && !snap.busy,
-                                onClick = { showDelete = true },
-                            ) { Text("從相機刪除", color = if (snap.canDelete) MaterialTheme.colorScheme.error else Color.Unspecified) }
+                            Text(stringResource(R.string.selected_n, selected.size), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            OutlinedButton(onClick = { selected = emptySet() }) { Text(stringResource(R.string.clear_selection)) }
+                            TextButton(onClick = {
+                                service?.hide(selected, !allHidden)
+                                selected = emptySet()
+                            }) { Text(stringResource(if (allHidden) R.string.unhide else R.string.hide)) }
+                            if (snap.canDelete) {
+                                TextButton(
+                                    enabled = !snap.busy,
+                                    onClick = { showDelete = true },
+                                ) { Text(stringResource(R.string.delete_from_camera), color = MaterialTheme.colorScheme.error) }
+                            }
                         }
                         if (!snap.canDelete) {
                             Text(
-                                "這台相機在手機連線模式不允許刪除照片。",
+                                stringResource(R.string.delete_not_allowed_note),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -354,13 +400,16 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         if (showPrint) PrintDialog()
         if (showDelete) DeleteDialog(snap)
         if (previewJobs.isNotEmpty()) PrintPreview()
+        if (showHiddenList) HiddenDialog(snap)
+        viewer?.let { PhotoViewer(it, snap) }
         if (showLog) {
-            val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { "（沒有記錄）" } }
+            val none = stringResource(R.string.no_log)
+            val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { none } }
             AlertDialog(
                 onDismissRequest = { showLog = false },
-                confirmButton = { TextButton(onClick = { showLog = false }) { Text("關閉") } },
-                dismissButton = { TextButton(onClick = { copyLog(text) }) { Text("複製記錄") } },
-                title = { Text("連線記錄") },
+                confirmButton = { TextButton(onClick = { showLog = false }) { Text(stringResource(R.string.close)) } },
+                dismissButton = { TextButton(onClick = { copyLog(text) }) { Text(stringResource(R.string.copy_log)) } },
+                title = { Text(stringResource(R.string.log_title)) },
                 text = {
                     Text(
                         text,
@@ -381,28 +430,28 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(snap.status, style = MaterialTheme.typography.titleMedium)
-                if (snap.progress.isNotEmpty()) {
-                    Text(snap.progress, style = MaterialTheme.typography.bodyMedium)
+                Text(say(snap.status), style = MaterialTheme.typography.titleMedium)
+                if (snap.progress.key.isNotEmpty()) {
+                    Text(say(snap.progress), style = MaterialTheme.typography.bodyMedium)
                 }
                 if (snap.busy) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     TextButton(onClick = { service?.cancel() }, contentPadding = PaddingValues(0.dp)) {
-                        Text("取消下載")
+                        Text(stringResource(R.string.cancel_download))
                     }
                 }
                 if (snap.connected) {
                     TextButton(onClick = { service?.disconnect() }, contentPadding = PaddingValues(0.dp)) {
-                        Text("中斷連線")
+                        Text(stringResource(R.string.disconnect))
                     }
                 }
-                if (snap.printStatus.isNotEmpty()) {
-                    Text("列印：${snap.printStatus}", style = MaterialTheme.typography.bodyMedium)
+                if (snap.printStatus.key.isNotEmpty()) {
+                    Text(stringResource(R.string.print_status, say(snap.printStatus)), style = MaterialTheme.typography.bodyMedium)
                 }
                 if (snap.printBusy) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     TextButton(onClick = { service?.cancelPrint() }, contentPadding = PaddingValues(0.dp)) {
-                        Text("取消列印")
+                        Text(stringResource(R.string.cancel_print))
                     }
                 }
             }
@@ -413,42 +462,42 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private fun ConnectForm() {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "相機：MENU → 網路 → 智慧型手機連線 → 連線，然後掃描相機畫面上的 QR Code。",
+                stringResource(R.string.connect_hint),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Button(onClick = { scanCameraQr() }, modifier = Modifier.fillMaxWidth()) {
-                Text("掃描相機 QR Code")
+                Text(stringResource(R.string.scan_qr))
             }
             if (scanMessage.isNotEmpty()) {
                 Text(scanMessage, style = MaterialTheme.typography.bodySmall)
             }
             Text(
-                "或手動輸入相機顯示的 SSID 與密碼：",
+                stringResource(R.string.manual_hint),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedTextField(
                 value = ssidInput,
                 onValueChange = { ssidInput = it.trim() },
-                label = { Text("SSID（例如 DIRECT-xxxx:ZV-E10）") },
+                label = { Text(stringResource(R.string.ssid_label)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = passInput,
                 onValueChange = { passInput = it },
-                label = { Text("密碼") },
+                label = { Text(stringResource(R.string.password)) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { connect(ssidInput, passInput, false) }, enabled = ssidInput.isNotEmpty()) {
-                    Text("用密碼連線")
+                    Text(stringResource(R.string.connect_with_password))
                 }
                 OutlinedButton(onClick = { connect(ssidInput, passInput, true) }) {
-                    Text("用目前的 Wi-Fi")
+                    Text(stringResource(R.string.use_current_wifi))
                 }
             }
         }
@@ -456,7 +505,10 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     @Composable
     private fun Grid(snap: Snapshot) {
-        val groups = remember(snap.items) { groupsOf(snap.items) }
+        val shown = remember(snap.items, showHidden) { snap.items.filter { showHidden || !it.hidden } }
+        val groups = remember(shown) { groupsOf(shown) }
+        // A tap opens the photo large, paging through every photo in the grid.
+        val viewable = remember(shown) { shown.filter { it.loaded }.map { it.handle } }
         val open = openGroup?.let { first -> groups.firstOrNull { it.first().handle == first } }
         if (open != null) {
             BackHandler { openGroup = null }
@@ -483,7 +535,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             items(groups, key = { it.first().handle }) { g ->
                 val cover = g.first()
                 if (g.size == 1) {
-                    Thumb(cover, cover.handle in selected, snap.version)
+                    Thumb(cover, cover.handle in selected, snap.version) {
+                        if (selected.isEmpty()) viewer = Viewer(viewable, cover.handle) else toggle(cover)
+                    }
                 } else {
                     val handles = g.map { it.handle }
                     Thumb(
@@ -491,7 +545,8 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         isSelected = handles.any { it in selected },
                         version = snap.version,
                         more = g.size - 1,
-                        // While selecting, a tap adds or removes the whole group.
+                        // A tap opens the group, and while selecting it adds or
+                        // removes the whole group.
                         onClick = {
                             if (selected.isEmpty()) {
                                 openGroup = cover.handle
@@ -525,15 +580,15 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         val newest = shortTime(g.first().captureDate)
         val oldest = shortTime(g.last().captureDate)
         val time = if (newest == oldest || oldest.isEmpty()) newest else "$oldest – ${newest.substringAfter(' ')}"
-        val pickable = g.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
+        val pickable = g.filter(::pickable).map { it.handle }
         val position = remember(snap.items) { snap.items.withIndex().associate { (i, item) -> item.handle to i } }
         val state = rememberLazyGridState()
         ReportVisible(state, position)
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = { openGroup = null }) { Text("← 返回") }
+                TextButton(onClick = { openGroup = null }) { Text(stringResource(R.string.back)) }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("${g.size} 張", style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.photo_count, g.size), style = MaterialTheme.typography.titleSmall)
                     if (time.isNotEmpty()) {
                         Text(time, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -541,7 +596,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 if (pickable.isNotEmpty()) {
                     val all = selected.containsAll(pickable)
                     TextButton(onClick = { selected = if (all) selected - pickable.toSet() else selected + pickable }) {
-                        Text(if (all) "取消選取" else "選這組")
+                        Text(stringResource(if (all) R.string.deselect else R.string.select_group))
                     }
                 }
             }
@@ -557,12 +612,18 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     .fillMaxSize()
                     .dragToSelect(state, cells, cellOfKey),
             ) {
-                items(g, key = { it.handle }) { item -> Thumb(item, item.handle in selected, snap.version) }
+                val viewable = g.filter { it.loaded }.map { it.handle }
+                items(g, key = { it.handle }) { item ->
+                    Thumb(item, item.handle in selected, snap.version) {
+                        if (selected.isEmpty()) viewer = Viewer(viewable, item.handle) else toggle(item)
+                    }
+                }
             }
         }
     }
 
-    private fun pickable(item: Item) = item.loaded && !item.saved && !item.queued
+    /** Photos that can be selected: downloaded or not, but not while queued. */
+    private fun pickable(item: Item) = item.loaded && !item.queued
 
     /**
      * Google Photos-style selection: long-press a cell, then drag. Every cell between the
@@ -651,13 +712,15 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         return out
     }
 
-    /** "20261225T101010" -> "12/25 10:10:10". */
-    private fun shortTime(date: String): String =
-        if (date.length >= 15 && date[8] == 'T') {
-            "${date.substring(4, 6)}/${date.substring(6, 8)} ${date.substring(9, 11)}:${date.substring(11, 13)}:${date.substring(13, 15)}"
-        } else {
-            ""
-        }
+    /** "20261225T101010" as month, day and time in the app's language, or "" if unreadable. */
+    private fun shortTime(date: String): String {
+        val time = runCatching {
+            LocalDateTime.parse(date.take(15), DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss"))
+        }.getOrNull() ?: return ""
+        val locale = resources.configuration.locales[0] ?: Locale.getDefault()
+        val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "MMMdHHmmss")
+        return time.format(DateTimeFormatter.ofPattern(pattern, locale))
+    }
 
     /** "DSC01234-Edit.JPG" -> "DSC01234": the RAW and JPEG of one shot share it. */
     private fun stem(name: String) = name.takeWhile { it.isLetterOrDigit() }.uppercase()
@@ -685,25 +748,27 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         selected = emptySet()
                         showDelete = false
                     },
-                ) { Text("刪除 ${plan.size} 個檔案", color = MaterialTheme.colorScheme.error) }
+                ) { Text(stringResource(R.string.delete_n_files, plan.size), color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { showDelete = false }) { Text("取消") } },
-            title = { Text("從相機刪除 ${plan.size} 個檔案？") },
+            dismissButton = { TextButton(onClick = { showDelete = false }) { Text(stringResource(R.string.cancel)) } },
+            title = { Text(stringResource(R.string.delete_title, plan.size)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("會直接刪掉相機記憶卡上的檔案，無法復原。")
+                    Text(stringResource(R.string.delete_warning))
                     if (notSaved > 0) {
-                        Text("其中 $notSaved 個還沒下載到手機。", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.delete_not_saved, notSaved), color = MaterialTheme.colorScheme.error)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "同名的 RAW 和 JPEG 一起刪" + if (deletePairs && extra > 0) "（多 $extra 個）" else "",
+                            stringResource(R.string.delete_pairs) +
+                                if (deletePairs && extra > 0) stringResource(R.string.delete_pairs_extra, extra) else "",
                             modifier = Modifier.weight(1f),
                         )
                         Switch(checked = deletePairs, onCheckedChange = { deletePairs = it })
                     }
                     Text(
-                        plan.take(6).joinToString("、") { it.filename } + if (plan.size > 6) " 等 ${plan.size} 個" else "",
+                        plan.take(6).joinToString(stringResource(R.string.list_separator)) { it.filename } +
+                            if (plan.size > 6) stringResource(R.string.and_more, plan.size) else "",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -780,9 +845,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     // Material 3 full-screen dialog: close on the left, the action on the right,
                     // at the top where it cannot be pushed off screen or under the system bars.
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { discardPreview() }) { Text("取消") }
+                        TextButton(onClick = { discardPreview() }) { Text(stringResource(R.string.cancel)) }
                         Text(
-                            if (jobs.size > 1) "列印預覽 ${i + 1}/${jobs.size}" else "列印預覽",
+                            if (jobs.size > 1) stringResource(R.string.print_preview_n, i + 1, jobs.size) else stringResource(R.string.print_preview),
                             style = MaterialTheme.typography.titleLarge,
                             maxLines = 1,
                             modifier = Modifier.weight(1f),
@@ -791,14 +856,14 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                             val toPrint = previewJobs
                             previewJobs = emptyList()
                             startPrinting(toPrint)
-                        }) { Text("列印 ${jobs.size} 張", maxLines = 1) }
+                        }) { Text(stringResource(R.string.print_n, jobs.size), maxLines = 1) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for ((value, label) in listOf("card" to "卡片", "square" to "方形")) {
+                        for ((value, label) in listOf("card" to R.string.paper_card, "square" to R.string.paper_square)) {
                             FilterChip(
                                 selected = paper == value,
                                 onClick = { paper = value; prefs.paper = value },
-                                label = { Text(label) },
+                                label = { Text(stringResource(label)) },
                             )
                         }
                     }
@@ -836,30 +901,29 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                                 )
                             }
                             if (failed) {
-                                Text("讀不了這張照片", modifier = Modifier.align(Alignment.Center))
+                                Text(stringResource(R.string.cant_read_photo), modifier = Modifier.align(Alignment.Center))
                             }
                         }
                     }
                     Text(job.name, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !job.fill, onClick = { update(job.copy(fill = false)) }, label = { Text("完整照片") })
-                        FilterChip(selected = job.fill, onClick = { update(job.copy(fill = true)) }, label = { Text("填滿裁切") })
+                        FilterChip(selected = !job.fill, onClick = { update(job.copy(fill = false)) }, label = { Text(stringResource(R.string.layout_fit)) })
+                        FilterChip(selected = job.fill, onClick = { update(job.copy(fill = true)) }, label = { Text(stringResource(R.string.layout_fill)) })
                         if (jobs.size > 1) {
                             TextButton(onClick = {
                                 previewJobs = previewJobs.map { it.copy(fill = job.fill, focusX = 0.5f, focusY = 0.5f) }
-                            }) { Text("套用到全部") }
+                            }) { Text(stringResource(R.string.apply_all)) }
                         }
                     }
                     Text(
-                        if (job.fill) "拖動預覽可以移動裁切位置。無邊框列印，四邊會再被切掉一點點。"
-                        else "照片保持原本比例，空白處印成白色。",
+                        stringResource(if (job.fill) R.string.fill_hint else R.string.fit_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (jobs.size > 1) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(enabled = i > 0, onClick = { index = i - 1 }) { Text("上一張") }
-                            TextButton(enabled = i < jobs.lastIndex, onClick = { index = i + 1 }) { Text("下一張") }
+                            TextButton(enabled = i > 0, onClick = { index = i - 1 }) { Text(stringResource(R.string.previous)) }
+                            TextButton(enabled = i < jobs.lastIndex, onClick = { index = i + 1 }) { Text(stringResource(R.string.next)) }
                         }
                     }
                 }
@@ -886,40 +950,40 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         showPrint = false
                         pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
-                ) { Text("選照片預覽") }
+                ) { Text(stringResource(R.string.pick_to_preview)) }
             },
-            dismissButton = { TextButton(onClick = { showPrint = false }) { Text("取消") } },
-            title = { Text("用 SELPHY QX20 列印") },
+            dismissButton = { TextButton(onClick = { showPrint = false }) { Text(stringResource(R.string.cancel)) } },
+            title = { Text(stringResource(R.string.print_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "印表機開機後會開自己的 Wi-Fi（QX20-xxxx），密碼在墨盒蓋內側的標籤上。列印時手機會離開相機的 Wi-Fi。",
+                        stringResource(R.string.print_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = printerSsid,
                         onValueChange = { printerSsid = it },
-                        label = { Text("印表機 Wi-Fi 名稱") },
+                        label = { Text(stringResource(R.string.printer_wifi_name)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = printerPassword,
                         onValueChange = { printerPassword = it },
-                        label = { Text("密碼") },
+                        label = { Text(stringResource(R.string.password)) },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text("相紙")
+                    Text(stringResource(R.string.paper))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for ((value, label) in listOf("card" to "卡片 54×85", "square" to "方形 72×85")) {
-                            FilterChip(selected = paper == value, onClick = { paper = value }, label = { Text(label) })
+                        for ((value, label) in listOf("card" to R.string.paper_card_size, "square" to R.string.paper_square_size)) {
+                            FilterChip(selected = paper == value, onClick = { paper = value }, label = { Text(stringResource(label)) })
                         }
                     }
                     if (snapshot.busy) {
-                        Text("照片還在下載，下載完再列印。", style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.print_wait_download), style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },
@@ -940,17 +1004,17 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     prefs.groupStrictness = strictness
                     service?.applyGrouping()
                     showGrouping = false
-                }) { Text("套用") }
+                }) { Text(stringResource(R.string.apply)) }
             },
-            dismissButton = { TextButton(onClick = { showGrouping = false }) { Text("取消") } },
-            title = { Text("照片分組") },
+            dismissButton = { TextButton(onClick = { showGrouping = false }) { Text(stringResource(R.string.cancel)) } },
+            title = { Text(stringResource(R.string.grouping_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("把連拍和相似的照片分組", modifier = Modifier.weight(1f))
+                        Text(stringResource(R.string.grouping_switch), modifier = Modifier.weight(1f))
                         Switch(checked = enabled, onCheckedChange = { enabled = it })
                     }
-                    Text("連拍間隔：%.1f 秒內算同一組".format(gapMs / 1000.0))
+                    Text(stringResource(R.string.grouping_gap, "%.1f".format(gapMs / 1000.0)))
                     Slider(
                         value = gapMs / 1000f,
                         onValueChange = { gapMs = (Math.round(it * 2) * 500).toLong() },
@@ -958,19 +1022,23 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         steps = 18,
                         enabled = enabled,
                     )
-                    Text("換景判斷（縮圖要多像才算同一個畫面）")
+                    Text(stringResource(R.string.grouping_scene))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for ((value, label) in listOf("loose" to "寬鬆", "normal" to "標準", "strict" to "嚴格")) {
+                        for ((value, label) in listOf(
+                            "loose" to R.string.strictness_loose,
+                            "normal" to R.string.strictness_normal,
+                            "strict" to R.string.strictness_strict,
+                        )) {
                             FilterChip(
                                 selected = strictness == value,
                                 onClick = { strictness = value },
-                                label = { Text(label) },
+                                label = { Text(stringResource(label)) },
                                 enabled = enabled,
                             )
                         }
                     }
                     Text(
-                        "寬鬆：同一隻鳥稍微換姿勢也算同一組。嚴格：畫面一變就分開。",
+                        stringResource(R.string.grouping_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -980,12 +1048,264 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     }
 
     @Composable
+    private fun say(w: Words): String = LocalContext.current.say(w)
+
+    /**
+     * The hidden photos still on the camera, as runs of file numbers in camera order,
+     * so they are easy to tick in the camera's own delete screen.
+     */
+    @Composable
+    private fun HiddenDialog(snap: Snapshot) {
+        val hidden = snap.items.filter { it.loaded && it.hidden }
+        val runs = remember(hidden) { hiddenRuns(hidden) }
+        AlertDialog(
+            onDismissRequest = { showHiddenList = false },
+            confirmButton = { TextButton(onClick = { showHiddenList = false }) { Text(stringResource(R.string.close)) } },
+            dismissButton = {
+                if (hidden.isNotEmpty()) {
+                    TextButton(onClick = {
+                        service?.hide(hidden.map { it.handle }, false)
+                        showHiddenList = false
+                    }) { Text(stringResource(R.string.unhide)) }
+                }
+            },
+            title = { Text(stringResource(R.string.hidden_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        stringResource(R.string.hidden_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (runs.isEmpty()) Text(stringResource(R.string.hidden_empty))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .heightIn(max = 280.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        for (run in runs) {
+                            val name = if (run.first == run.last) run.first else stringResource(R.string.range, run.first, run.last)
+                            Text(stringResource(R.string.range_count, name, run.count), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.hidden_show_in_grid), modifier = Modifier.weight(1f))
+                        Switch(checked = showHidden, onCheckedChange = { showHidden = it })
+                    }
+                }
+            },
+        )
+    }
+
+    /** One run of hidden shots with consecutive file numbers, such as DSC01234 to DSC01240. */
+    private data class HiddenRun(val first: String, val last: String, val count: Int)
+
+    private fun hiddenRuns(items: List<Item>): List<HiddenRun> {
+        // The RAW and JPEG of a shot share a stem and are one image on the camera.
+        val stems = items.map { stem(it.filename) }.distinct()
+        val numbered = Regex("^(\\D*)(\\d+)$")
+        val (withNumbers, others) = stems.partition { numbered.matches(it) }
+        val runs = ArrayList<HiddenRun>()
+        withNumbers
+            .map { numbered.find(it)!!.groupValues }
+            .sortedWith(compareBy({ it[1] }, { it[2].toLong() }))
+            .forEach { g ->
+                val prev = runs.lastOrNull()
+                val n = g[2].toLong()
+                val prevMatch = prev?.let { numbered.find(it.last)!!.groupValues }
+                if (prevMatch != null && prevMatch[1] == g[1] && prevMatch[2].toLong() + 1 == n) {
+                    runs[runs.lastIndex] = prev.copy(last = g[0], count = prev.count + 1)
+                } else {
+                    runs.add(HiddenRun(g[0], g[0], 1))
+                }
+            }
+        return runs + others.sorted().map { HiddenRun(it, it, 1) }
+    }
+
+    /**
+     * Shows photos one at a time, as large as the screen allows. The full JPEG comes from
+     * the camera while the thumbnail stands in; swipe for the next one, pinch or
+     * double-tap to zoom.
+     */
+    @Composable
+    private fun PhotoViewer(v: Viewer, snap: Snapshot) {
+        val byHandle = remember(snap.items) { snap.items.associateBy { it.handle } }
+        val pager = rememberPagerState(initialPage = v.handles.indexOf(v.start).coerceAtLeast(0)) { v.handles.size }
+        var zoomed by remember { mutableStateOf(false) }
+        val current = v.handles.getOrNull(pager.currentPage)
+        LaunchedEffect(current) { service?.preview(current) }
+        DisposableEffect(Unit) { onDispose { service?.preview(null) } }
+        Dialog(
+            onDismissRequest = { viewer = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black),
+            ) {
+                HorizontalPager(
+                    state = pager,
+                    userScrollEnabled = !zoomed,
+                    key = { v.handles[it] },
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    val item = byHandle[v.handles[page]]
+                    if (item != null) {
+                        ViewerPage(item, snap.preview, page == pager.currentPage) { zoomed = it }
+                    }
+                }
+                val item = current?.let { byHandle[it] } ?: return@Box
+                val bar = Color.Black.copy(alpha = 0.55f)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .background(bar)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    TextButton(onClick = { viewer = null }) { Text(stringResource(R.string.close), color = Color.White) }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(item.filename, color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                        Text(
+                            "${shortTime(item.captureDate)}  ${pager.currentPage + 1}/${v.handles.size}",
+                            color = Color.White.copy(alpha = 0.75f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                val p = snap.preview?.takeIf { it.handle == item.handle }
+                val note = when {
+                    p == null -> ""
+                    p.error.key.isNotEmpty() -> say(p.error)
+                    p.path == null -> stringResource(R.string.viewer_loading, p.percent)
+                    else -> ""
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(bar)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(note, color = Color.White, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { service?.hide(listOf(item.handle), !item.hidden) }) {
+                        Text(stringResource(if (item.hidden) R.string.unhide else R.string.hide), color = Color.White)
+                    }
+                    when {
+                        item.queued -> Text(stringResource(R.string.badge_queued), color = Color.White)
+                        item.saved -> Text(stringResource(R.string.badge_saved), color = Color.White)
+                        else -> FilledTonalButton(onClick = {
+                            startForegroundService(Intent(this@MainActivity, TransferService::class.java))
+                            service?.download(listOf(item.handle))
+                        }) { Text(stringResource(R.string.download)) }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ViewerPage(item: Item, preview: PreviewState?, current: Boolean, onZoom: (Boolean) -> Unit) {
+        val thumb = remember(item.handle, item.thumb) { service?.thumbBitmap(item) }
+        val path = preview?.takeIf { it.handle == item.handle }?.path
+        var full by remember(item.handle) { mutableStateOf<android.graphics.Bitmap?>(null) }
+        LaunchedEffect(path) {
+            if (path != null) full = withContext(Dispatchers.IO) { decodeForScreen(path) }
+        }
+        var scale by remember(item.handle) { mutableFloatStateOf(1f) }
+        var offset by remember(item.handle) { mutableStateOf(Offset.Zero) }
+        LaunchedEffect(current) {
+            if (!current) {
+                scale = 1f
+                offset = Offset.Zero
+            }
+        }
+        LaunchedEffect(scale, current) { if (current) onZoom(scale > 1f) }
+        val bmp = full ?: thumb ?: return
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = item.filename,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(item.handle) {
+                    detectTapGestures(onDoubleTap = {
+                        scale = if (scale > 1f) 1f else 2.5f
+                        offset = Offset.Zero
+                    })
+                }
+                .pointerInput(item.handle) {
+                    // Two fingers zoom; once zoomed, one finger pans. Otherwise the
+                    // pager gets the swipe.
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            if (event.changes.size > 1 || scale > 1f) {
+                                scale = (scale * event.calculateZoom()).coerceIn(1f, 5f)
+                                val pan = event.calculatePan()
+                                val maxX = size.width * (scale - 1) / 2
+                                val maxY = size.height * (scale - 1) / 2
+                                offset = if (scale == 1f) {
+                                    Offset.Zero
+                                } else {
+                                    Offset(
+                                        (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                        (offset.y + pan.y).coerceIn(-maxY, maxY),
+                                    )
+                                }
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                },
+        )
+    }
+
+    /** Decodes a camera JPEG small enough to draw, turned the way the camera was held. */
+    private fun decodeForScreen(path: String): android.graphics.Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > LARGEST_SIDE) sample *= 2
+        val bmp = android.graphics.BitmapFactory.decodeFile(
+            path,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        val degrees = when (
+            runCatching {
+                android.media.ExifInterface(path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)
+            }.getOrDefault(1)
+        ) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> return bmp
+        }
+        val m = android.graphics.Matrix().apply { postRotate(degrees) }
+        return android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+    }
+
+    @Composable
     private fun Thumb(
         item: Item,
         isSelected: Boolean,
         version: Int,
         more: Int = 0,
-        onClick: (() -> Unit)? = null,
+        onClick: () -> Unit,
     ) {
         val bmp = remember(item.handle, item.thumb, version) { service?.thumbBitmap(item) }
         val saved = item.saved
@@ -997,16 +1317,16 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .border(3.dp, outline, shape)
-                .clickable(enabled = onClick != null || (item.loaded && !item.queued)) {
-                    if (onClick != null) onClick() else toggle(item.handle)
-                },
+                .clickable(enabled = item.loaded, onClick = onClick),
         ) {
             if (bmp != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = item.filename,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (item.hidden) 0.4f else 1f),
                 )
             }
             if (item.deleteRefused) {
@@ -1018,7 +1338,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         .padding(top = 32.dp, end = 6.dp),
                 ) {
                     Text(
-                        "無法刪除",
+                        stringResource(R.string.badge_delete_refused),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1034,7 +1354,21 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         .padding(6.dp),
                 ) {
                     Text(
-                        "排隊中",
+                        stringResource(R.string.badge_queued),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            } else if (item.hidden) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.badge_hidden),
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
@@ -1048,7 +1382,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         .padding(6.dp),
                 ) {
                     Text(
-                        "已修圖",
+                        stringResource(R.string.badge_edited),
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
@@ -1062,7 +1396,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                         .padding(6.dp),
                 ) {
                     Text(
-                        "已存",
+                        stringResource(R.string.badge_saved),
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
@@ -1114,6 +1448,9 @@ fun ZvTheme(content: @Composable () -> Unit) {
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }
+
+/** The longest side a photo is decoded at for the large view, a size every GPU can draw. */
+private const val LARGEST_SIDE = 4096
 
 /** The drag in progress: where it started, the selection before it, and whether it adds. */
 private class DragSelection {
