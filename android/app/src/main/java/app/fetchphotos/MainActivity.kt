@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -39,6 +40,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -62,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +103,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private var snapshot by mutableStateOf(Snapshot())
     private var selected by mutableStateOf(setOf<Int>())
     private var showLog by mutableStateOf(false)
+    private var showGrouping by mutableStateOf(false)
+    // Groups the user opened, by the handle of their first photo.
+    private val expanded = mutableStateMapOf<Int, Boolean>()
     private var ssidInput by mutableStateOf("")
     private var passInput by mutableStateOf("")
     private var scanMessage by mutableStateOf("")
@@ -238,6 +246,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 TopAppBar(
                     title = { Text("Fetch Photos") },
                     actions = {
+                        TextButton(onClick = { showGrouping = true }) { Text("分組") }
                         TextButton(onClick = { showLog = true }) { Text("記錄") }
                         TextButton(onClick = { openBatterySettings() }) { Text("電池") }
                     },
@@ -271,6 +280,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 Grid(snap)
             }
         }
+        if (showGrouping) GroupingDialog()
         if (showLog) {
             val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { "（沒有記錄）" } }
             AlertDialog(
@@ -365,11 +375,14 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     @Composable
     private fun Grid(snap: Snapshot) {
         val state = rememberLazyGridState()
-        // Report the visible page; the engine loads details and thumbnails for it only.
-        LaunchedEffect(state) {
+        val groups = remember(snap.items) { groupsOf(snap.items) }
+        val position = remember(snap.items) { snap.items.withIndex().associate { (i, item) -> item.handle to i } }
+        // Report the visible page (as list positions); the engine loads details and
+        // thumbnails for it only.
+        LaunchedEffect(state, position) {
             snapshotFlow {
-                val visibleItems = state.layoutInfo.visibleItemsInfo
-                (visibleItems.firstOrNull()?.index ?: 0) to (visibleItems.lastOrNull()?.index ?: 0)
+                val shown = state.layoutInfo.visibleItemsInfo.mapNotNull { position[it.key as? Int] }
+                (shown.minOrNull() ?: 0) to (shown.maxOrNull() ?: 0)
             }
                 .distinctUntilChanged()
                 .collect { (from, to) -> service?.visible(from, to) }
@@ -382,14 +395,134 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             contentPadding = PaddingValues(bottom = 96.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            items(snap.items, key = { it.handle }) { item ->
-                Thumb(item, item.handle in selected, snap.version)
+            for (g in groups) {
+                if (g.size == 1) {
+                    val item = g.first()
+                    item(key = item.handle) { Thumb(item, item.handle in selected, snap.version) }
+                    continue
+                }
+                val open = expanded[g.first().handle] == true
+                item(key = "group-${g.first().handle}", span = { GridItemSpan(maxLineSpan) }) {
+                    GroupHeader(g, open)
+                }
+                // A closed group shows its first photo; open it to see them all.
+                val shown = if (open) g else g.take(1)
+                items(shown, key = { it.handle }) { item ->
+                    Thumb(item, item.handle in selected, snap.version, more = if (open) 0 else g.size - 1)
+                }
+            }
+        }
+    }
+
+    /** Splits the list into runs of the same group number. */
+    private fun groupsOf(items: List<Item>): List<List<Item>> {
+        val out = ArrayList<List<Item>>()
+        var cur = ArrayList<Item>()
+        for (item in items) {
+            if (cur.isNotEmpty() && cur.last().group != item.group) {
+                out.add(cur)
+                cur = ArrayList()
+            }
+            cur.add(item)
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        return out
+    }
+
+    /** "20261225T101010" -> "12/25 10:10:10". */
+    private fun shortTime(date: String): String =
+        if (date.length >= 15 && date[8] == 'T') {
+            "${date.substring(4, 6)}/${date.substring(6, 8)} ${date.substring(9, 11)}:${date.substring(11, 13)}:${date.substring(13, 15)}"
+        } else {
+            ""
+        }
+
+    @Composable
+    private fun GroupHeader(g: List<Item>, open: Boolean) {
+        val newest = shortTime(g.first().captureDate)
+        val oldest = shortTime(g.last().captureDate)
+        val time = if (newest == oldest || oldest.isEmpty()) newest else "$oldest – ${newest.substringAfter(' ')}"
+        val pickable = g.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .clickable { expanded[g.first().handle] = !open }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("${if (open) "▾" else "▸"} ${g.size} 張", style = MaterialTheme.typography.titleSmall)
+                if (time.isNotEmpty()) {
+                    Text(time, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (pickable.isNotEmpty()) {
+                val all = selected.containsAll(pickable)
+                TextButton(onClick = { selected = if (all) selected - pickable.toSet() else selected + pickable }) {
+                    Text(if (all) "取消選取" else "選這組")
+                }
             }
         }
     }
 
     @Composable
-    private fun Thumb(item: Item, isSelected: Boolean, version: Int) {
+    private fun GroupingDialog() {
+        var enabled by remember { mutableStateOf(prefs.groupEnabled) }
+        var gapMs by remember { mutableStateOf(prefs.groupGapMs) }
+        var strictness by remember { mutableStateOf(prefs.groupStrictness) }
+        AlertDialog(
+            onDismissRequest = { showGrouping = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    prefs.groupEnabled = enabled
+                    prefs.groupGapMs = gapMs
+                    prefs.groupStrictness = strictness
+                    service?.applyGrouping()
+                    expanded.clear()
+                    showGrouping = false
+                }) { Text("套用") }
+            },
+            dismissButton = { TextButton(onClick = { showGrouping = false }) { Text("取消") } },
+            title = { Text("照片分組") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("把連拍和相似的照片分組", modifier = Modifier.weight(1f))
+                        Switch(checked = enabled, onCheckedChange = { enabled = it })
+                    }
+                    Text("連拍間隔：%.1f 秒內算同一組".format(gapMs / 1000.0))
+                    Slider(
+                        value = gapMs / 1000f,
+                        onValueChange = { gapMs = (Math.round(it * 2) * 500).toLong() },
+                        valueRange = 0.5f..10f,
+                        steps = 18,
+                        enabled = enabled,
+                    )
+                    Text("換景判斷（縮圖要多像才算同一個畫面）")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((value, label) in listOf("loose" to "寬鬆", "normal" to "標準", "strict" to "嚴格")) {
+                            FilterChip(
+                                selected = strictness == value,
+                                onClick = { strictness = value },
+                                label = { Text(label) },
+                                enabled = enabled,
+                            )
+                        }
+                    }
+                    Text(
+                        "寬鬆：同一隻鳥稍微換姿勢也算同一組。嚴格：畫面一變就分開。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+        )
+    }
+
+    @Composable
+    private fun Thumb(item: Item, isSelected: Boolean, version: Int, more: Int = 0) {
         val bmp = remember(item.handle, item.thumb, version) { service?.thumbBitmap(item) }
         val saved = item.saved
         val shape = RoundedCornerShape(12.dp)
@@ -463,6 +596,22 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     Text(
                         "已存",
                         style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (more > 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(bottom = 26.dp, end = 6.dp),
+                ) {
+                    Text(
+                        "+$more",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }

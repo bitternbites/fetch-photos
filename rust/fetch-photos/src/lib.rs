@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod core;
 pub mod runtime;
+pub mod similar;
 pub mod ptp;
 pub mod ptpip;
 pub mod qr;

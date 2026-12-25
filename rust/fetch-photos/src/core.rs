@@ -113,6 +113,123 @@ impl EditedIndex {
     }
 }
 
+/// How strictly two thumbnails must match to count as the same scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Strictness {
+    Loose,
+    #[default]
+    Normal,
+    Strict,
+}
+
+impl Strictness {
+    /// Largest fingerprint distance (of 64 bits) still counted as the same scene.
+    pub fn max_distance(self) -> u32 {
+        match self {
+            Strictness::Loose => 16,
+            Strictness::Normal => 11,
+            Strictness::Strict => 7,
+        }
+    }
+}
+
+/// Rules for grouping neighbouring shots.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupSettings {
+    pub enabled: bool,
+    /// Shots this close in time are one burst (unless the scene changes).
+    pub gap_ms: u64,
+    pub strictness: Strictness,
+    /// A pause up to this long still joins the group when the scene is the same.
+    pub merge_ms: u64,
+}
+
+impl Default for GroupSettings {
+    fn default() -> Self {
+        GroupSettings { enabled: true, gap_ms: 2_000, strictness: Strictness::Normal, merge_ms: 30_000 }
+    }
+}
+
+/// Milliseconds of a PTP date "YYYYMMDDThhmmss[.s]" on a continuous scale.
+pub fn capture_ms(date: &str) -> Option<i64> {
+    let b = date.as_bytes();
+    if b.len() < 15 || b[8] != b'T' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> { date.get(r)?.parse().ok() };
+    let (y, mo, d) = (num(0..4)?, num(4..6)?, num(6..8)?);
+    let (h, mi, sec) = (num(9..11)?, num(11..13)?, num(13..15)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Tenths of a second, when the camera gives them.
+    let tenths = match (b.get(15), b.get(16)) {
+        (Some(b'.'), Some(c)) if c.is_ascii_digit() => (c - b'0') as i64,
+        _ => 0,
+    };
+    // Days from civil (Howard Hinnant).
+    let (y, m) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + tenths * 100)
+}
+
+/// Group number for each position of `m.handles`: neighbours with the same number are
+/// one group. Time decides first (a burst stays together), the thumbnails decide where
+/// a burst changed scene and whether a shot after a pause is the same scene again.
+pub fn group_ids(m: &Model) -> Vec<u32> {
+    let s = m.grouping;
+    let mut ids = Vec::with_capacity(m.handles.len());
+    let mut id = 0u32;
+    let mut prev: Option<&Entry> = None;
+    // The nearest fingerprint in the current group, so a shot without a thumbnail yet
+    // does not hide the scene from the shots around it.
+    let mut group_hash: Option<u64> = None;
+    for (i, h) in m.handles.iter().enumerate() {
+        let cur = m.entries.get(h);
+        let hash = m.hashes.get(h).copied();
+        if i > 0 && !same_group(&s, prev, group_hash, cur, hash) {
+            id += 1;
+            group_hash = None;
+        }
+        if hash.is_some() {
+            group_hash = hash;
+        }
+        ids.push(id);
+        prev = cur;
+    }
+    ids
+}
+
+fn same_group(s: &GroupSettings, a: Option<&Entry>, a_hash: Option<u64>, b: Option<&Entry>, b_hash: Option<u64>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    if !s.enabled {
+        return false;
+    }
+    let (Some(ta), Some(tb)) = (capture_ms(&a.capture_date), capture_ms(&b.capture_date)) else {
+        return false;
+    };
+    let dt = (ta - tb).unsigned_abs();
+    // The RAW and JPEG of one shot.
+    if dt <= 1_000 && name_key(&a.filename).is_some() && name_key(&a.filename) == name_key(&b.filename) {
+        return true;
+    }
+    let similar = match (a_hash, b_hash) {
+        (Some(x), Some(y)) => Some(crate::similar::distance(x, y) <= s.strictness.max_distance()),
+        _ => None,
+    };
+    if dt <= s.gap_ms {
+        // A burst: split only where the thumbnails show a new scene.
+        similar != Some(false)
+    } else {
+        dt <= s.merge_ms && similar == Some(true)
+    }
+}
+
 /// Messages the app sends (JSON with a "type" field).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -138,6 +255,8 @@ pub enum UiMsg {
         from: usize,
         to: usize,
     },
+    /// How to group neighbouring shots.
+    Grouping(GroupSettings),
     /// Every Lightcraft export currently in the gallery.
     Edited {
         photos: Vec<EditedPhoto>,
@@ -162,7 +281,8 @@ pub enum Msg {
     /// Details for a batch; `skipped` are folders or handles the camera could not describe.
     Infos { op: u64, entries: Vec<Entry>, skipped: Vec<u32> },
     InfoFailed { op: u64, error: String },
-    ThumbLoaded { op: u64, handle: u32 },
+    /// `hash`: the thumbnail's fingerprint, when it could be decoded.
+    ThumbLoaded { op: u64, handle: u32, hash: Option<u64> },
     ThumbFailed { op: u64, handle: u32, error: String, link_lost: bool },
     Chunk { op: u64, handle: u32, offset: u64 },
     Completed { op: u64, handle: u32, path: String },
@@ -229,6 +349,9 @@ pub struct Model {
     pub saved: HashSet<String>,
     pub edited: EditedIndex,
     pub thumbs: HashSet<u32>,
+    /// Thumbnail fingerprints, for grouping.
+    pub hashes: HashMap<u32, u64>,
+    pub grouping: GroupSettings,
     pub thumb_failed: HashSet<u32>,
     pub list_wanted: bool,
     pub queue: VecDeque<u32>,
@@ -420,8 +543,11 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             }
         }
 
-        Msg::ThumbLoaded { op, handle } => {
+        Msg::ThumbLoaded { op, handle, hash } => {
             m.thumbs.insert(handle);
+            if let Some(h) = hash {
+                m.hashes.insert(handle, h);
+            }
             m.items_version += 1;
             if m.current(op) {
                 m.inflight = None;
@@ -591,6 +717,10 @@ fn update_ui(m: &mut Model, ui: UiMsg, cmds: &mut Vec<Cmd>) {
         UiMsg::Visible { from, to } => {
             m.visible = (from, to.max(from));
         }
+        UiMsg::Grouping(g) => {
+            m.grouping = g;
+            m.items_version += 1;
+        }
         UiMsg::Edited { photos } => {
             m.edited = EditedIndex::new(&photos);
             m.items_version += 1;
@@ -697,6 +827,8 @@ pub struct ItemView<'a> {
     pub edited: bool,
     pub queued: bool,
     pub thumb: bool,
+    /// Neighbouring items with the same number form one group.
+    pub group: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -724,9 +856,11 @@ pub struct View<'a> {
 pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
     let queued = |h: u32| m.queue.contains(&h) || m.active.as_ref().map(|a| a.handle) == Some(h);
     let items = (known_items_version != m.items_version).then(|| {
+        let groups = group_ids(m);
         m.handles
             .iter()
-            .map(|&h| match m.entries.get(&h) {
+            .zip(groups)
+            .map(|(&h, group)| match m.entries.get(&h) {
                 Some(e) => ItemView {
                     handle: h,
                     loaded: true,
@@ -738,6 +872,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     edited: m.edited.matches(e, &m.camera_model),
                     queued: queued(h),
                     thumb: m.thumbs.contains(&h),
+                    group,
                 },
                 None => ItemView {
                     handle: h,
@@ -750,6 +885,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     edited: false,
                     queued: false,
                     thumb: false,
+                    group,
                 },
             })
             .collect()
@@ -808,7 +944,7 @@ mod tests {
     fn settle(m: &mut Model) {
         m.thumb_failed.extend(m.handles.iter().copied());
         if let Some(op) = m.inflight {
-            update(m, Msg::ThumbLoaded { op, handle: 34 });
+            update(m, Msg::ThumbLoaded { op, handle: 34, hash: None });
         }
     }
 
@@ -872,7 +1008,7 @@ mod tests {
         let c = update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
         assert!(c.is_empty());
         let thumb_op = m.inflight.unwrap();
-        let c = update(&mut m, Msg::ThumbLoaded { op: thumb_op, handle: 34 });
+        let c = update(&mut m, Msg::ThumbLoaded { op: thumb_op, handle: 34, hash: None });
         assert!(matches!(&c[0], Cmd::Read { entry, .. } if entry.handle == 33));
     }
 
@@ -990,6 +1126,67 @@ mod tests {
         let items = view(&m, 0).items.unwrap();
         assert!(items.iter().find(|i| i.handle == 34).unwrap().edited);
         assert!(!items.iter().find(|i| i.handle == 33).unwrap().edited);
+    }
+
+    fn shot(h: u32, name: &str, date: &str) -> Entry {
+        Entry { handle: h, filename: name.into(), size: 10, size_known: true, capture_date: date.into() }
+    }
+
+    /// A model holding these shots (newest first) and fingerprints.
+    fn shots(list: &[(u32, &str, &str, Option<u64>)]) -> Model {
+        let mut m = Model::new(HashSet::new());
+        for &(h, name, date, hash) in list {
+            m.handles.push(h);
+            m.entries.insert(h, shot(h, name, date));
+            if let Some(x) = hash {
+                m.hashes.insert(h, x);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn parses_capture_times() {
+        assert_eq!(capture_ms("20261225T101011").unwrap() - capture_ms("20261225T101010").unwrap(), 1000);
+        assert_eq!(capture_ms("20270101T000000").unwrap() - capture_ms("20261231T235959").unwrap(), 1000);
+        assert_eq!(capture_ms("20261225T101010.5").unwrap() - capture_ms("20261225T101010").unwrap(), 500);
+        assert_eq!(capture_ms(""), None);
+        assert_eq!(capture_ms("20261325T101010"), None);
+    }
+
+    #[test]
+    fn groups_bursts_and_splits_on_scene_change() {
+        let bird = 0x0F0F_0F0F_0F0F_0F0Fu64;
+        let same_bird = bird ^ 0b111; // 3 bits off
+        let flower = !bird;
+        let m = shots(&[
+            // A burst of the bird, then (still within the burst gap) the camera turns to a flower.
+            (10, "DSC00010.ARW", "20261225T101003", Some(flower)),
+            (9, "DSC00009.ARW", "20261225T101002", Some(same_bird)),
+            (8, "DSC00008.ARW", "20261225T101001.5", Some(bird)),
+            (7, "DSC00007.ARW", "20261225T101001", None), // thumbnail not loaded yet: time decides
+            // 20 s pause, same bird again: joins.
+            (6, "DSC00006.ARW", "20261225T100941", Some(bird)),
+            // 20 s pause, a different scene: new group.
+            (5, "DSC00005.ARW", "20261225T100921", Some(flower)),
+            // RAW + JPEG of one shot, 10 minutes earlier.
+            (4, "DSC00004.JPG", "20261225T095000", None),
+            (3, "DSC00004.ARW", "20261225T095000", None),
+        ]);
+        assert_eq!(group_ids(&m), vec![0, 1, 1, 1, 1, 2, 3, 3]);
+    }
+
+    #[test]
+    fn strictness_and_switch_change_groups() {
+        let a = 0u64;
+        let b = 0xFFF; // 12 bits off: a new scene for "normal", the same for "loose"
+        let mut m = shots(&[(2, "DSC00002.ARW", "20261225T101001", Some(b)), (1, "DSC00001.ARW", "20261225T101000", Some(a))]);
+        assert_eq!(group_ids(&m), vec![0, 1]);
+        let msg: UiMsg = serde_json::from_str(r#"{"type":"grouping","enabled":true,"gapMs":2000,"strictness":"loose"}"#).unwrap();
+        update(&mut m, Msg::Ui(msg));
+        assert_eq!(group_ids(&m), vec![0, 0]);
+        update(&mut m, Msg::Ui(UiMsg::Grouping(GroupSettings { enabled: false, ..GroupSettings::default() })));
+        assert_eq!(group_ids(&m), vec![0, 1]);
     }
 
     #[test]

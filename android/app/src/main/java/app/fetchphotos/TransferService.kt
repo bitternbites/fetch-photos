@@ -42,6 +42,8 @@ data class Item(
     val edited: Boolean,
     val queued: Boolean,
     val thumb: Boolean,
+    /** Neighbouring items with the same number are one group (a burst or one scene). */
+    val group: Int,
 )
 
 data class ViewState(
@@ -116,6 +118,7 @@ class TransferService : Service(), CameraNetwork.Listener {
         log("Fetch Photos $version (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
         engine = Native.engineStart(filesDir.absolutePath, prefs.guid, "Fetch Photos ${Build.MODEL}")
         main.post(poller)
+        applyGrouping()
         rescanEdits()
     }
 
@@ -227,6 +230,15 @@ class TransferService : Service(), CameraNetwork.Listener {
 
     fun cancel() = dispatch(msg("cancel"))
 
+    /** Sends the saved grouping rules to the engine. */
+    fun applyGrouping() {
+        dispatch(msg("grouping") {
+            put("enabled", prefs.groupEnabled)
+            put("gapMs", prefs.groupGapMs)
+            put("strictness", prefs.groupStrictness)
+        })
+    }
+
     fun download(handles: Collection<Int>) {
         if (handles.isEmpty()) return
         goForeground()
@@ -309,6 +321,7 @@ class TransferService : Service(), CameraNetwork.Listener {
             edited = o.optBoolean("edited"),
             queued = o.optBoolean("queued"),
             thumb = o.optBoolean("thumb"),
+            group = o.optInt("group"),
         )
     }
 

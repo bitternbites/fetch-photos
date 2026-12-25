@@ -348,16 +348,18 @@ impl Executor {
         };
         match cam.thumb(handle) {
             Ok(bytes) => {
-                {
+                let hash = {
                     let mut t = guard(&self.thumbs);
                     if t.len() > 1500 {
                         if let Some(k) = t.keys().next().copied() {
                             t.remove(&k);
                         }
                     }
+                    let hash = crate::similar::thumb_hash(&bytes);
                     t.insert(handle, bytes);
-                }
-                self.send(Msg::ThumbLoaded { op, handle });
+                    hash
+                };
+                self.send(Msg::ThumbLoaded { op, handle, hash });
             }
             Err(e) => {
                 let link_lost = matches!(e, Error::Io(_));
