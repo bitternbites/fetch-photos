@@ -127,4 +127,38 @@ mod tests {
         assert!(t.has("link_lost") && !t.has("open_failed"));
         assert_eq!(t.to_string(), "download_failed(A.JPG, link_lost(reset))");
     }
+
+    /// Every key the engine sends has words in English and in Traditional
+    /// Chinese, so the app never shows a bare key.
+    #[test]
+    fn every_key_has_words_in_both_languages() {
+        let sources = [
+            include_str!("core.rs"),
+            include_str!("runtime.rs"),
+            include_str!("selphy.rs"),
+            include_str!("print_image.rs"),
+        ];
+        let languages = [
+            include_str!("../../../android/app/src/main/res/values/strings.xml"),
+            include_str!("../../../android/app/src/main/res/values-b+zh+Hant/strings.xml"),
+        ];
+        let mut keys = Vec::new();
+        for source in sources {
+            for (i, _) in source.match_indices("text!(") {
+                let rest = source[i + 6..].trim_start();
+                if let Some(key) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) {
+                    keys.push(key);
+                }
+            }
+        }
+        assert!(keys.len() > 50, "found only {} keys", keys.len());
+        for xml in languages {
+            for key in &keys {
+                assert!(
+                    xml.contains(&format!("name=\"core_{key}\"")),
+                    "core_{key} is missing"
+                );
+            }
+        }
+    }
 }
