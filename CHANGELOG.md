@@ -3,6 +3,13 @@
 All notable changes to this project are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- A tap opens a photo full screen, with the full JPEG from the camera, swipe to the next one and pinch or double-tap to zoom. A long press selects, as in Google Photos.
+- Hide photos to delete on the camera later. The hidden list shows them as runs of file numbers, and drops them once they are gone from the camera.
+- English and Traditional Chinese, following the phone's language or Android's per-app language setting. Dates follow the language too.
+- Downloaded photos can be selected again, to hide or delete them.
+
 ## 0.1.0
 
 First minimum viable version.

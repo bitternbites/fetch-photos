@@ -354,7 +354,7 @@ impl Camera {
                     }
                 }
                 refusal.get_or_insert(if r.ok() {
-                    Error::Protocol("相機傳回空的檔案".into())
+                    Error::Protocol("the camera sent an empty file".into())
                 } else {
                     Error::Response {
                         op: o,
@@ -372,9 +372,9 @@ impl Camera {
                     method = n;
                 }
                 None => {
-                    return Err(
-                        refusal.unwrap_or_else(|| Error::Protocol("相機沒有可用的讀檔指令".into()))
-                    );
+                    return Err(refusal.unwrap_or_else(|| {
+                        Error::Protocol("the camera offers no way to read files".into())
+                    }));
                 }
             }
         }

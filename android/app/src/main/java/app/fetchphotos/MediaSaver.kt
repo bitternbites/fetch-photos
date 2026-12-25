@@ -36,7 +36,7 @@ object MediaSaver {
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(collection, values)
-            ?: throw IllegalStateException("無法在相簿建立 $displayName")
+            ?: throw IllegalStateException("could not create $displayName in the gallery")
         try {
             resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 20) } }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)

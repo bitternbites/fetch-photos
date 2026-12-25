@@ -2,6 +2,8 @@
 //! out at the size the printer expects. A Sony ARW prints from the largest
 //! JPEG preview embedded in it.
 
+use crate::text;
+use crate::text::Text;
 use deku::prelude::*;
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, ImageDecoder};
 use serde::{Deserialize, Serialize};
@@ -52,14 +54,26 @@ impl Paper {
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
     /// The file is neither a JPEG nor a TIFF-based RAW.
-    #[error("不支援這種檔案，請選 JPEG 或 ARW")]
+    #[error("not a JPEG or ARW file")]
     Unsupported,
-    #[error("這個 RAW 檔裡沒有可列印的預覽圖")]
+    #[error("the RAW file has no preview to print")]
     NoPreview,
-    #[error("讀不了這張照片：{0}")]
+    #[error("failed to decode the photo: {0}")]
     Decode(String),
-    #[error("讀不了這個檔案：{0}")]
+    #[error("failed to read the file: {0}")]
     Read(#[from] io::Error),
+}
+
+impl PrepareError {
+    /// Says what went wrong in words the app shows.
+    pub fn text(&self) -> Text {
+        match self {
+            PrepareError::Unsupported => text!("prepare_unsupported"),
+            PrepareError::NoPreview => text!("prepare_no_preview"),
+            PrepareError::Decode(e) => text!("prepare_decode_failed", e),
+            PrepareError::Read(e) => text!("prepare_read_failed", e.to_string()),
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, PrepareError>;

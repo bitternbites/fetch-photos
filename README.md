@@ -10,43 +10,53 @@ Releases signed with the fixed key (see [Signing](#signing)) install over each o
 
 ## Usage
 
+The app speaks English or Traditional Chinese. It follows the phone's language, and Android's per-app language setting (**Settings → Apps → Fetch Photos → Language**) can switch it on its own. Button names below are the English ones.
+
 ### 1. Connect the camera
 
 On the camera: **MENU → Network → Smartphone Connect**, which shows a QR code with the camera's Wi-Fi Direct SSID and password.
 
-In the app, tap **掃描相機 QR Code** (scan camera QR code) and point it at the camera screen. The app parses the `W01:S:…;P:…;C:…;M:…;` payload, joins `DIRECT-<id>:<model>`, and opens the PTP/IP session. Manual SSID and password entry (**用密碼連線**), or **用目前的 Wi-Fi** (use current Wi-Fi), also work.
+In the app, tap **Scan camera QR code** and point it at the camera screen. The app parses the `W01:S:…;P:…;C:…;M:…;` payload, joins `DIRECT-<id>:<model>`, and opens the PTP/IP session. Typing the SSID and password (**Connect with password**), or **Use current Wi-Fi**, also work.
 
 ### 2. Browse and download
 
 The file list loads page by page: only object handles are fetched up front; file details and thumbnails load for the part of the grid on screen.
 
-Tap thumbnails to select, or long-press one and drag across the grid to select many, as in Google Photos: every cell between the first and the one under your finger is selected (a group cell selects its whole group), dragging back unselects, and the grid scrolls near the top and bottom edges. Then tap **下載** (download). Files land in the gallery under `DCIM/ZVE10`. The grid shows thumbnails only, without file names.
+As in Google Photos, a tap opens a photo large and a long press selects:
+
+- **Tap** a photo to see it full screen. The thumbnail shows at once while the full JPEG comes from the camera into a cache that keeps only that one file, nothing is added to the gallery. Swipe for the next photo, pinch or double-tap to zoom. RAW files show their thumbnail only. **Download** and **Hide** work from there too.
+- **Long-press** a photo and drag across the grid to select many: every cell between the first and the one under your finger is selected (a group cell selects its whole group), dragging back unselects, and the grid scrolls near the top and bottom edges. While anything is selected, a tap adds or removes a photo.
+
+Then tap **Download**. Files land in the gallery under `DCIM/ZVE10`. The grid shows thumbnails only, without file names.
 
 | Badge | Meaning |
 | --- | --- |
-| 排隊中 | Queued or downloading |
-| 已存 | Already saved to the gallery |
-| 已修圖 | A Lightcraft export of this photo is in the gallery |
-| 無法刪除 | The camera refused to delete this file |
+| Queued | Queued or downloading |
+| Saved | Already saved to the gallery |
+| Edited | A Lightcraft export of this photo is in the gallery |
+| Hidden | Hidden, to be deleted on the camera |
+| Can't delete | The camera refused to delete this file |
 
 Downloads run in a foreground service. A dropped link reconnects and resumes from the last chunk (up to 8 attempts); a file the camera refuses fails at once with the camera's response code in the status and log.
 
 ### 3. Delete from the camera
 
-With photos selected, **從相機刪除** (delete from camera) removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line that starts `Camera reads by` ends with `deletes true` or `deletes false`); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **無法刪除**.
+The ZV-E10 does not let a phone delete, so the app marks what to delete instead. Select photos and tap **Hide**: they leave the grid and their groups' **+N** counts. **Hidden (N)** lists them as runs of file numbers in camera order, such as `DSC01234 to DSC01240 (7)`, to tick in the camera's **Delete → Multiple Images** screen, and can show them in the grid again. The list is kept by file name and size in `hidden.txt`. After the next connection has read the details of every file on the camera, hidden files that are gone leave the list. Nothing is dropped when the listing stops early, or when none of the saved or hidden files is on the card, which likely means another card is in.
+
+On a camera that allows deleting, **Delete from camera** removes them from the camera's card with PTP `DeleteObject`, after a confirmation that names the number of files, warns how many are not downloaded yet, and offers to delete the RAW and JPEG of each shot together. The app sends deletes only if the camera lists `DeleteObject` in this session (the log line that starts `Camera reads by` ends with `deletes true` or `deletes false`); a camera that answers "not supported" or "access denied" is not asked again, and a refused file is marked **Can't delete**.
 
 On a real ZV-E10 (first generation) in smartphone mode, the camera does not offer `DeleteObject`, so the button stays off and the app says so (tested 2026-12-25). Delete those photos on the camera itself.
 
 ### 4. Group bursts
 
-The grid stays one continuous grid: a group takes a single cell, its newest photo with a **+N** badge. Tap the cell to open the group, where **選這組** (select group) selects all of it; Back returns to the grid. Time decides the groups first, thumbnails second:
+The grid stays one continuous grid: a group takes a single cell, its newest photo with a **+N** badge. Tap the cell to open the group, where **Select group** selects all of it; Back returns to the grid. Time decides the groups first, thumbnails second:
 
 1. Shots within the burst gap are one group.
 2. Inside a burst, a large thumbnail difference starts a new group (the scene changed).
 3. After a pause of up to 30 s, a shot with a similar thumbnail joins the previous group.
 4. The ARW and JPG of one shot always stay together.
 
-Similarity is a 64-bit dHash of the camera's thumbnail, compared by Hamming distance. Settings live under **分組** (grouping):
+Similarity is a 64-bit dHash of the camera's thumbnail, compared by Hamming distance. Settings live under **Groups**:
 
 | Setting | Default | Description |
 | --- | --- | --- |
@@ -60,23 +70,23 @@ With photo access granted, the app reads gallery images saved by [Lightcraft](ht
 
 ### 6. Print on a SELPHY QX20
 
-**列印** (print) prints photos straight to a Canon SELPHY QX20 over its own Wi-Fi, without SELPHY Photo Layout.
+**Print** prints photos straight to a Canon SELPHY QX20 over its own Wi-Fi, without SELPHY Photo Layout.
 
 1. Turn the printer on. It opens its own network, `QX20-xxxx`; the password is on the label inside the ink cassette door.
-2. Tap **列印**, enter that SSID and password once, then **選照片預覽** (pick photos to preview). The system photo picker shows downloaded photos and Lightcraft exports alike.
-3. The preview shows each photo exactly as it will print, at the paper's proportions. **完整照片** (whole photo, the default) keeps the photo's own 3:2 and fills the rest with white; **填滿裁切** (fill and crop) covers the paper edge to edge, and dragging the preview moves the crop. **套用到全部** applies the choice to every photo.
-4. **列印** ends the camera session, joins the printer's Wi-Fi, and prints the photos one by one. Take each sheet out when it is done: the next print waits for it.
+2. Tap **Print**, enter that SSID and password once, then **Pick photos to preview**. The system photo picker shows downloaded photos and Lightcraft exports alike.
+3. The preview shows each photo exactly as it will print, at the paper's proportions. **Whole photo** (the default) keeps the photo's own 3:2 and fills the rest with white; **Fill and crop** covers the paper edge to edge, and dragging the preview moves the crop. **Apply to all** applies the choice to every photo.
+4. **Print** ends the camera session, joins the printer's Wi-Fi, and prints the photos one by one. Take each sheet out when it is done: the next print waits for it.
 
 | Paper | Printer code | Prepared JPEG |
 | --- | --- | --- |
-| 卡片 (card, 54 × 85 mm sticker) | 18 | 644 × 826, portrait; landscape photos are turned; a 3:2 photo prints 551 × 826 |
-| 方形 (square, 72 × 85 mm sticker) | 17 | 848 × 826; a 3:2 photo prints 848 × 565 |
+| Card (54 × 85 mm sticker) | 18 | 644 × 826, portrait; landscape photos are turned; a 3:2 photo prints 551 × 826 |
+| Square (72 × 85 mm sticker) | 17 | 848 × 826; a 3:2 photo prints 848 × 565 |
 
 Photos are turned upright from EXIF and printed borderless and glossy; the printer trims a sliver past each edge. Square paper has printed on a real QX20; card paper has only been tested against the fake printer so far. An ARW prints from its largest embedded JPEG preview. A printer that does not answer is retried twice; a printer error stops the batch, since the printer then needs a power cycle. Printing is refused while a download is running.
 
 ### 7. Logs
 
-**記錄** (log) shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
+**Log** shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **Copy log** copies it to the clipboard. The first line names the app version. The log is in English in both languages.
 
 ## Desktop CLI
 
@@ -144,7 +154,8 @@ Without either, CI signs with a throwaway key and the APK will not install over 
 ## Architecture
 
 - **Rust core, Kotlin shell**: All transfer logic is in `rust/fetch-photos`; the Android app (Jetpack Compose, Material 3 with dynamic color) only draws the view and makes system calls (Wi-Fi, gallery, notifications) over JNI.
-- **Model-View-Update**: `core::update(&mut Model, Msg) -> Vec<Cmd>` is pure and owns the download queue, retries, resume, paging, grouping, and edit matching. `runtime.rs` executes `Cmd`s on a camera thread and timers, one camera operation in flight at a time.
+- **Model-View-Update**: `core::update(&mut Model, Msg) -> Vec<Cmd>` is pure and owns the download queue, retries, resume, paging, grouping, the hidden list, the large view and edit matching.
+- **Languages**: the core sends messages as a key and its arguments (`text.rs`), never as sentences. The app looks each key up as a `core_` string in `res/values` (English) or `res/values-b+zh+Hant` (Traditional Chinese). A test checks that every key the core sends has words in both. `runtime.rs` executes `Cmd`s on a camera thread and timers, one camera operation in flight at a time.
 - **Protocol layer**:
   - Discovery: Wi-Fi Direct, SSDP, then `dd.xml`.
   - PTP/IP on TCP 15740: command and event channels, probe keepalive.

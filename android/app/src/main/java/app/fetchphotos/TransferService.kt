@@ -38,6 +38,8 @@ data class Item(
     val sizeKnown: Boolean,
     val captureDate: String,
     val saved: Boolean,
+    /** Marked to be deleted on the camera, and left out of the grid. */
+    val hidden: Boolean = false,
     /** A Lightcraft export of this photo is in the gallery. */
     val edited: Boolean,
     val queued: Boolean,
@@ -62,20 +64,29 @@ data class PrintJob(
         else JSONObject().put("mode", "fit")
 }
 
+/** The photo shown large: how much of it has arrived, and its file once it all has. */
+data class PreviewState(
+    val handle: Int,
+    val percent: Int,
+    val path: String?,
+    val error: Words,
+)
+
 data class ViewState(
-    val status: String = "尚未連線",
-    val progress: String = "",
+    val status: Words = Words("not_connected"),
+    val progress: Words = Words(),
     val connected: Boolean = false,
     val wantOnline: Boolean = false,
     val busy: Boolean = false,
     val total: Int = 0,
     val items: List<Item> = emptyList(),
     val version: Long = 0,
-    val printStatus: String = "",
+    val printStatus: Words = Words(),
     val printBusy: Boolean = false,
     /** The camera lists DeleteObject in this session. */
     val canDelete: Boolean = false,
     val deleting: Int = 0,
+    val preview: PreviewState? = null,
 )
 
 /**
@@ -135,9 +146,9 @@ class TransferService : Service(), CameraNetwork.Listener {
         super.onCreate()
         prefs = Prefs(this)
         net = CameraNetwork(this)
-        printerNet = CameraNetwork(this, "印表機")
+        printerNet = CameraNetwork(this, "printer")
         getSystemService(NotificationManager::class.java)
-            .createNotificationChannel(NotificationChannel(CHANNEL, "傳輸", NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(NotificationChannel(CHANNEL, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW))
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
         log("Fetch Photos $version (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
         engine = Native.engineStart(filesDir.absolutePath, prefs.guid, "Fetch Photos ${Build.MODEL}")
@@ -313,6 +324,15 @@ class TransferService : Service(), CameraNetwork.Listener {
         dispatch(msg("delete") { put("handles", JSONArray(handles.toList())) })
     }
 
+    /** Shows this photo large, reading its full file from the camera; null closes it. */
+    fun preview(handle: Int?) = dispatch(msg("preview") { if (handle != null) put("handle", handle) })
+
+    /** Hides these photos from the grid until they are deleted on the camera, or shows them again. */
+    fun hide(handles: Collection<Int>, hidden: Boolean) {
+        if (handles.isEmpty()) return
+        dispatch(msg("hide") { put("handles", JSONArray(handles.toList())); put("hidden", hidden) })
+    }
+
     fun download(handles: Collection<Int>) {
         if (handles.isEmpty()) return
         goForeground()
@@ -361,18 +381,26 @@ class TransferService : Service(), CameraNetwork.Listener {
             items = parseItems(o.getJSONArray("items"))
         }
         val next = ViewState(
-            status = o.optString("status"),
-            progress = o.optString("progress"),
+            status = Words.parse(o.optJSONObject("status")),
+            progress = Words.parse(o.optJSONObject("progress")),
             connected = o.optBoolean("connected"),
             wantOnline = o.optBoolean("wantOnline"),
             busy = o.optBoolean("busy"),
             total = o.optInt("total"),
             items = items,
             version = o.optLong("version"),
-            printStatus = o.optJSONObject("print")?.optString("status").orEmpty(),
+            printStatus = Words.parse(o.optJSONObject("print")?.optJSONObject("status")),
             printBusy = o.optJSONObject("print")?.optBoolean("busy") == true,
             canDelete = o.optBoolean("canDelete"),
             deleting = o.optInt("deleting"),
+            preview = o.optJSONObject("preview")?.let { p ->
+                PreviewState(
+                    handle = p.getInt("handle"),
+                    percent = p.optInt("percent"),
+                    path = if (p.isNull("path")) null else p.optString("path"),
+                    error = Words.parse(p.optJSONObject("error")),
+                )
+            },
         )
         val changed = next != view
         view = next
@@ -384,7 +412,7 @@ class TransferService : Service(), CameraNetwork.Listener {
             dispatch(msg("printerNetwork") { put("ready", false) })
         }
         wasPrinting = next.printBusy
-        val text = if (next.printBusy) next.printStatus else next.progress.ifEmpty { next.status }
+        val text = say(if (next.printBusy) next.printStatus else next.progress.takeIf { it.key.isNotEmpty() } ?: next.status)
         if (text != lastNotified) {
             lastNotified = text
             notifyText(text)
@@ -402,6 +430,7 @@ class TransferService : Service(), CameraNetwork.Listener {
             sizeKnown = o.optBoolean("sizeKnown", true),
             captureDate = o.optString("captureDate"),
             saved = o.optBoolean("saved"),
+            hidden = o.optBoolean("hidden"),
             edited = o.optBoolean("edited"),
             queued = o.optBoolean("queued"),
             thumb = o.optBoolean("thumb"),
@@ -466,7 +495,7 @@ class TransferService : Service(), CameraNetwork.Listener {
     }
 
     private fun goForeground() {
-        val n = buildNotification(view.status)
+        val n = buildNotification(say(view.status))
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {

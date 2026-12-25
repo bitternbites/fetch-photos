@@ -6,6 +6,8 @@
 //! batches around what the user sees, which the app reports as `Visible`.
 
 use crate::print_image::{Layout, Paper};
+use crate::text;
+use crate::text::Text;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -197,8 +199,8 @@ pub struct PrintQueue {
     pub open: bool,
     pub ok: u32,
     pub failed: u32,
-    pub status: String,
-    pub last_failure: String,
+    pub status: Text,
+    pub last_failure: Text,
 }
 
 /// Messages the app sends as JSON tagged by a "type" field.
@@ -246,6 +248,18 @@ pub enum UiMsg {
         ready: bool,
     },
     CancelPrint,
+    /// Shows this photo large, reading its full file from the camera, or
+    /// closes the large view when `handle` is missing.
+    Preview {
+        #[serde(default)]
+        handle: Option<u32>,
+    },
+    /// Hides these files from the grid, to be deleted on the camera later,
+    /// or shows them again.
+    Hide {
+        handles: Vec<u32>,
+        hidden: bool,
+    },
     /// Lists every Lightcraft export now in the gallery.
     Edited {
         photos: Vec<EditedPhoto>,
@@ -271,7 +285,7 @@ pub enum Msg {
     },
     OpenFailed {
         op: u64,
-        error: String,
+        error: Text,
     },
     /// Lists all object handles, newest first.
     Listed {
@@ -280,7 +294,7 @@ pub enum Msg {
     },
     ListFailed {
         op: u64,
-        error: String,
+        error: Text,
     },
     /// Gives details for a batch, where `skipped` holds folders and handles the
     /// camera could not describe.
@@ -291,7 +305,7 @@ pub enum Msg {
     },
     InfoFailed {
         op: u64,
-        error: String,
+        error: Text,
     },
     /// Gives a thumbnail and its fingerprint `hash` when it could be decoded.
     ThumbLoaded {
@@ -302,7 +316,7 @@ pub enum Msg {
     ThumbFailed {
         op: u64,
         handle: u32,
-        error: String,
+        error: Text,
         link_lost: bool,
     },
     Chunk {
@@ -320,7 +334,7 @@ pub enum Msg {
     ChunkFailed {
         op: u64,
         handle: u32,
-        error: String,
+        error: Text,
         link_lost: bool,
     },
     RetryDue {
@@ -340,7 +354,7 @@ pub enum Msg {
     /// reached and trying again may help.
     PrintFailed {
         op: u64,
-        error: String,
+        error: Text,
         retry: bool,
     },
     PrintRetryDue {
@@ -350,10 +364,28 @@ pub enum Msg {
         op: u64,
         handle: u32,
     },
+    PreviewChunk {
+        op: u64,
+        handle: u32,
+        offset: u64,
+    },
+    PreviewReady {
+        op: u64,
+        handle: u32,
+        path: String,
+    },
+    /// Reports a failed preview read, where `link_lost` means it is read again
+    /// once the camera is back.
+    PreviewFailed {
+        op: u64,
+        handle: u32,
+        error: Text,
+        link_lost: bool,
+    },
     DeleteFailed {
         op: u64,
         handle: u32,
-        error: String,
+        error: Text,
         link_lost: bool,
         refused_all: bool,
     },
@@ -405,6 +437,11 @@ pub enum Cmd {
         delay: Duration,
         timer: Timer,
     },
+    /// Reads the next chunk of `entry` into its preview file.
+    Preview {
+        op: u64,
+        entry: Entry,
+    },
     /// Deletes one file on the camera's card.
     Delete {
         op: u64,
@@ -420,6 +457,8 @@ pub enum Cmd {
     CancelPrint,
     /// Saves the list of files already in the gallery.
     PersistSaved,
+    /// Writes the hidden list to disk.
+    PersistHidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -427,6 +466,24 @@ pub struct Active {
     pub handle: u32,
     pub offset: u64,
     pub attempt: u32,
+}
+
+/// The photo shown large, its file read from the camera into `path` up to
+/// `offset`. `ready` means the whole file is there, and `error` tells why it
+/// could not be read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Preview {
+    pub handle: u32,
+    pub offset: u64,
+    pub path: String,
+    pub ready: bool,
+    pub error: Text,
+}
+
+impl Preview {
+    fn pending(&self) -> bool {
+        !self.ready && self.error.is_empty()
+    }
 }
 
 /// Everything the app knows. `handles` lists every file on the camera, newest
@@ -437,8 +494,8 @@ pub struct Active {
 /// the batch summary.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
-    pub status: String,
-    pub progress: String,
+    pub status: Text,
+    pub progress: Text,
     pub want_online: bool,
     pub network_ready: bool,
     pub hosts: Vec<String>,
@@ -450,6 +507,8 @@ pub struct Model {
     pub items_version: u64,
     pub version: u64,
     pub saved: BTreeSet<String>,
+    pub hidden: BTreeSet<String>,
+    pub hidden_checked: bool,
     pub edited: EditedIndex,
     pub thumbs: BTreeSet<u32>,
     pub hashes: BTreeMap<u32, u64>,
@@ -458,9 +517,10 @@ pub struct Model {
     pub can_delete: bool,
     pub delete_queue: VecDeque<u32>,
     pub delete_refused: BTreeSet<u32>,
+    pub preview: Option<Preview>,
     pub delete_ok: u32,
     pub delete_failed: u32,
-    pub delete_error: String,
+    pub delete_error: Text,
     pub delete_open: bool,
     pub thumb_failed: BTreeSet<u32>,
     pub list_wanted: bool,
@@ -469,7 +529,7 @@ pub struct Model {
     pub finished: Vec<Finished>,
     pub ok: u32,
     pub failed: u32,
-    pub last_failure: String,
+    pub last_failure: Text,
     pub batch_open: bool,
     pub open_failures: u32,
     pub inflight: Option<u64>,
@@ -482,7 +542,7 @@ pub struct Model {
 impl Model {
     pub fn new(saved: BTreeSet<String>) -> Model {
         Model {
-            status: "尚未連線".into(),
+            status: text!("not_connected"),
             saved,
             visible: (0, 23),
             ..Default::default()
@@ -550,7 +610,7 @@ impl Model {
     }
 
     /// Counts a failed download attempt and retries it later or gives up.
-    fn attempt_failed(&mut self, error: &str, cmds: &mut Vec<Cmd>) {
+    fn attempt_failed(&mut self, error: Text, cmds: &mut Vec<Cmd>) {
         let Some(mut a) = self.active.take() else {
             return;
         };
@@ -561,14 +621,11 @@ impl Model {
             .unwrap_or_default();
         if a.attempt >= DOWNLOAD_ATTEMPTS {
             self.failed += 1;
-            self.last_failure = format!("{name}：{error}");
-            self.status = format!("{name} 下載失敗：{error}");
+            self.last_failure = text!("file_error", &name, &error);
+            self.status = text!("download_failed", name, error);
             self.items_version += 1;
         } else {
-            self.status = format!(
-                "{error}，第 {} 次重新連線…（已下載的部分會保留）",
-                a.attempt
-            );
+            self.status = text!("reconnecting", error, a.attempt);
             let attempt = a.attempt;
             self.active = Some(a);
             self.retry_later(attempt, cmds);
@@ -577,15 +634,15 @@ impl Model {
 
     /// Reconnects after a failed list or detail request, and gives up after a
     /// few tries.
-    fn browse_failed(&mut self, what: &str, error: &str, cmds: &mut Vec<Cmd>) {
+    fn browse_failed(&mut self, what: Text, error: Text, cmds: &mut Vec<Cmd>) {
         self.drop_link(cmds);
         self.open_failures += 1;
         if self.open_failures >= OPEN_ATTEMPTS {
             self.want_online = false;
             self.list_wanted = false;
-            self.status = format!("{what}失敗：{error}");
+            self.status = text!("step_failed", what, error);
         } else {
-            self.status = format!("{what}時斷線，重試中…");
+            self.status = text!("step_retrying", what);
             let n = self.open_failures;
             self.retry_later(n, cmds);
         }
@@ -605,6 +662,7 @@ pub struct ItemView<'a> {
     pub size_known: bool,
     pub capture_date: &'a str,
     pub saved: bool,
+    pub hidden: bool,
     pub edited: bool,
     pub queued: bool,
     pub thumb: bool,
@@ -618,8 +676,8 @@ pub struct ItemView<'a> {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View<'a> {
-    pub status: &'a str,
-    pub progress: &'a str,
+    pub status: &'a Text,
+    pub progress: &'a Text,
     pub connected: bool,
     pub want_online: bool,
     pub network_ready: bool,
@@ -637,13 +695,25 @@ pub struct View<'a> {
     pub print: PrintView<'a>,
     pub can_delete: bool,
     pub deleting: usize,
+    pub preview: Option<PreviewView<'a>>,
+}
+
+/// The photo shown large. `percent` counts how much of its file has arrived,
+/// and `path` is set once all of it has.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewView<'a> {
+    pub handle: u32,
+    pub percent: u8,
+    pub path: Option<&'a str>,
+    pub error: &'a Text,
 }
 
 /// Print status. The app keeps the printer's Wi-Fi while `busy` is true.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintView<'a> {
-    pub status: &'a str,
+    pub status: &'a Text,
     pub busy: bool,
     pub queued: usize,
     pub ok: u32,
@@ -779,15 +849,16 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     m.waiting_retry = None;
                     m.drop_link(&mut cmds);
                     if m.network_ready {
-                        m.status = "正在連線相機…".into();
+                        m.status = text!("connecting");
                     } else {
-                        m.status = "等待相機 Wi-Fi…".into();
+                        m.status = text!("waiting_wifi");
                         m.wait_for_network(&mut cmds);
                     }
                 }
                 UiMsg::Disconnect => {
                     m.want_online = false;
                     m.list_wanted = false;
+                    m.preview = None;
                     m.queue.clear();
                     m.active = None;
                     m.waiting_retry = None;
@@ -795,7 +866,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     m.batch_open = false;
                     m.progress.clear();
                     m.drop_link(&mut cmds);
-                    m.status = "已中斷連線".into();
+                    m.status = text!("disconnected");
                     m.items_version += 1;
                 }
                 UiMsg::Refresh => {
@@ -828,7 +899,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     m.waiting_retry = None;
                     m.batch_open = false;
                     m.progress.clear();
-                    m.status = "已取消下載（已下載的部分會保留）".into();
+                    m.status = text!("download_cancelled");
                     m.items_version += 1;
                 }
                 UiMsg::Network { ready, hosts } => {
@@ -841,7 +912,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     } else {
                         m.drop_link(&mut cmds);
                         if m.want_online {
-                            m.status = "相機 Wi-Fi 斷線，等待重新連上…".into();
+                            m.status = text!("wifi_lost");
                             m.wait_for_network(&mut cmds);
                         }
                     }
@@ -851,15 +922,15 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 }
                 UiMsg::Delete { handles } => {
                     if !m.connected {
-                        m.status = "要先連上相機才能刪除".into();
+                        m.status = text!("delete_needs_camera");
                         break 'ui;
                     }
                     if !m.can_delete {
-                        m.status = "這台相機在手機連線模式不允許刪除照片".into();
+                        m.status = text!("delete_not_allowed");
                         break 'ui;
                     }
                     if m.busy() {
-                        m.status = "照片還在下載，下載完再刪除".into();
+                        m.status = text!("delete_after_download");
                         break 'ui;
                     }
                     let fresh: Vec<u32> = handles
@@ -876,11 +947,11 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                         m.delete_error.clear();
                     }
                     m.delete_queue.extend(fresh);
-                    m.status = format!("刪除中…（{} 個）", m.delete_queue.len());
+                    m.status = text!("deleting", m.delete_queue.len());
                 }
                 UiMsg::Print { files, paper } => {
                     if m.busy() {
-                        m.print.status = "照片還在下載，下載完再列印".into();
+                        m.print.status = text!("print_after_download");
                         break 'ui;
                     }
                     if files.is_empty() {
@@ -900,7 +971,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     }
                     m.print.paper = paper;
                     m.print.queue.extend(files);
-                    m.print.status = "準備列印…".into();
+                    m.print.status = text!("print_starting");
                 }
                 UiMsg::PrinterNetwork { ready } => {
                     m.print.printer_ready = ready;
@@ -914,18 +985,50 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     } else {
                         m.print.active = None;
                     }
-                    m.print.status = format!(
-                        "已取消列印{}",
-                        if left > 0 {
-                            format!("，{left} 張沒印")
-                        } else {
-                            String::new()
-                        }
-                    );
+                    m.print.status = if left > 0 {
+                        text!("print_cancelled_left", left)
+                    } else {
+                        text!("print_cancelled")
+                    };
                 }
                 UiMsg::Grouping(g) => {
                     m.grouping = g;
                     m.items_version += 1;
+                }
+                UiMsg::Hide { handles, hidden } => {
+                    for e in handles.iter().filter_map(|&h| m.entries.get(&h)) {
+                        if hidden {
+                            m.hidden.insert(e.key());
+                        } else {
+                            m.hidden.remove(&e.key());
+                        }
+                    }
+                    m.items_version += 1;
+                    cmds.push(Cmd::PersistHidden);
+                }
+                UiMsg::Preview { handle } => {
+                    let Some(e) = handle.and_then(|h| m.entry(h)) else {
+                        m.preview = None;
+                        break 'ui;
+                    };
+                    if m.preview.as_ref().map(|p| p.handle) == Some(e.handle) {
+                        break 'ui;
+                    }
+                    let name = e.filename.to_ascii_lowercase();
+                    let jpeg = name.ends_with(".jpg") || name.ends_with(".jpeg");
+                    m.preview = Some(Preview {
+                        handle: e.handle,
+                        error: if jpeg {
+                            Text::default()
+                        } else {
+                            text!("preview_jpeg_only")
+                        },
+                        ..Default::default()
+                    });
+                    if jpeg {
+                        m.want_online = true;
+                        m.open_failures = 0;
+                    }
                 }
                 UiMsg::Edited { photos } => {
                     m.edited = EditedIndex::new(&photos);
@@ -941,7 +1044,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     m.finished.retain(|f| f.key != key);
                     m.ok = m.ok.saturating_sub(1);
                     m.failed += 1;
-                    m.status = format!("存到相簿失敗：{error}");
+                    m.status = text!("gallery_failed", error);
                     m.items_version += 1;
                 }
             }
@@ -965,7 +1068,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 m.can_delete = can_delete;
                 m.hosts.retain(|h| h != &host);
                 m.hosts.insert(0, host);
-                m.status = format!("已連線：{model}");
+                m.status = text!("connected", model);
             }
         }
         Msg::OpenFailed { op, error } => {
@@ -973,14 +1076,14 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 m.inflight = None;
                 m.connected = false;
                 if m.active.is_some() {
-                    m.attempt_failed(&error, &mut cmds);
+                    m.attempt_failed(error, &mut cmds);
                 } else {
                     m.open_failures += 1;
                     if m.open_failures >= OPEN_ATTEMPTS {
                         m.want_online = false;
-                        m.status = format!("連不上相機：{error}");
+                        m.status = text!("open_failed", error);
                     } else {
-                        m.status = "連線失敗，重試中…".into();
+                        m.status = text!("open_retrying");
                         let n = m.open_failures;
                         m.retry_later(n, &mut cmds);
                     }
@@ -997,15 +1100,16 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 m.entries.retain(|h, _| keep.contains(h));
                 m.thumbs.retain(|h| keep.contains(h));
                 m.thumb_failed.clear();
+                m.hidden_checked = false;
                 m.handles = handles;
                 m.items_version += 1;
                 m.progress.clear();
-                m.status = format!("共 {} 個檔案", m.handles.len());
+                m.status = text!("file_count", m.handles.len());
             }
         }
         Msg::ListFailed { op, error } => {
             if m.current(op) {
-                m.browse_failed("讀取清單", &error, &mut cmds);
+                m.browse_failed(text!("step_list"), error, &mut cmds);
             }
         }
 
@@ -1029,7 +1133,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
         }
         Msg::InfoFailed { op, error } => {
             if m.current(op) {
-                m.browse_failed("讀取檔案資訊", &error, &mut cmds);
+                m.browse_failed(text!("step_info"), error, &mut cmds);
             }
         }
 
@@ -1067,13 +1171,9 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                 if let Some(e) = m.entry(handle).cloned() {
                     let left = m.queue.len();
                     m.progress = if e.size_known && e.size > 0 {
-                        format!(
-                            "{} {}%（還有 {left} 個）",
-                            e.filename,
-                            offset * 100 / e.size
-                        )
+                        text!("progress_percent", e.filename, offset * 100 / e.size, left)
                     } else {
-                        format!("{} {} MB（還有 {left} 個）", e.filename, offset / 1_000_000)
+                        text!("progress_mb", e.filename, offset / 1_000_000, left)
                     };
                 }
             }
@@ -1106,7 +1206,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             if m.current(op) {
                 if link_lost {
                     m.drop_link(&mut cmds);
-                    m.attempt_failed(&error, &mut cmds);
+                    m.attempt_failed(error, &mut cmds);
                 } else {
                     m.inflight = None;
                     m.active = None;
@@ -1115,13 +1215,47 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                         .entry(handle)
                         .map(|e| e.filename.clone())
                         .unwrap_or_default();
-                    m.last_failure = format!("{name}：{error}");
-                    m.status = format!("{name} 下載失敗：{error}");
+                    m.last_failure = text!("file_error", &name, &error);
+                    m.status = text!("download_failed", name, error);
                     m.items_version += 1;
                 }
             }
         }
 
+        Msg::PreviewChunk { op, handle, offset } => {
+            if m.current(op) {
+                m.inflight = None;
+            }
+            if let Some(p) = m.preview.as_mut().filter(|p| p.handle == handle) {
+                p.offset = offset;
+            }
+        }
+        Msg::PreviewReady { op, handle, path } => {
+            if m.current(op) {
+                m.inflight = None;
+            }
+            if let Some(p) = m.preview.as_mut().filter(|p| p.handle == handle) {
+                p.path = path;
+                p.ready = true;
+            }
+        }
+        Msg::PreviewFailed {
+            op,
+            handle,
+            error,
+            link_lost,
+        } => {
+            if m.current(op) {
+                if link_lost {
+                    m.drop_link(&mut cmds);
+                } else {
+                    m.inflight = None;
+                    if let Some(p) = m.preview.as_mut().filter(|p| p.handle == handle) {
+                        p.error = error;
+                    }
+                }
+            }
+        }
         Msg::Deleted { op, handle } => {
             if m.current(op) {
                 m.inflight = None;
@@ -1131,6 +1265,9 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             m.thumbs.remove(&handle);
             m.hashes.remove(&handle);
             m.delete_refused.remove(&handle);
+            if m.preview.as_ref().map(|p| p.handle) == Some(handle) {
+                m.preview = None;
+            }
             m.delete_ok += 1;
             m.items_version += 1;
         }
@@ -1175,16 +1312,16 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     .unwrap_or_default();
                 let left = m.print.queue.len();
                 let more = if left > 0 {
-                    format!("（還有 {left} 張）")
+                    text!("print_left", left)
                 } else {
-                    String::new()
+                    Text::default()
                 };
                 m.print.status = match stage {
-                    PrintStage::Preparing => format!("準備 {name}…{more}"),
-                    PrintStage::Connecting => "連線印表機…".into(),
-                    PrintStage::RemoveSheet => "請拿走印表機上一張印好的相紙".into(),
-                    PrintStage::Sending(p) => format!("傳送 {name} {p}%{more}"),
-                    PrintStage::Printing => format!("正在印 {name}…{more}"),
+                    PrintStage::Preparing => text!("print_preparing", name, more),
+                    PrintStage::Connecting => text!("print_connecting"),
+                    PrintStage::RemoveSheet => text!("print_remove_sheet"),
+                    PrintStage::Sending(p) => text!("print_sending", name, p, more),
+                    PrintStage::Printing => text!("print_printing", name, more),
                 };
             }
         }
@@ -1202,7 +1339,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     return cmds;
                 };
                 if retry && attempt + 1 < PRINT_ATTEMPTS {
-                    m.print.status = format!("{error}，{} 秒後重試…", PRINT_COOLDOWN.as_secs());
+                    m.print.status = text!("print_retrying", error, PRINT_COOLDOWN.as_secs());
                     m.print.active = Some((file, attempt + 1));
                     let t = m.token();
                     m.print.waiting_retry = Some(t);
@@ -1212,7 +1349,7 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
                     });
                 } else {
                     m.print.failed += 1;
-                    m.print.last_failure = format!("{}：{error}", file.name);
+                    m.print.last_failure = text!("file_error", &file.name, error);
                     if !retry {
                         // A printer error stops the batch, since the printer
                         // needs attention.
@@ -1236,14 +1373,14 @@ pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
             if m.network_wait == Some(token) && !m.network_ready {
                 m.network_wait = None;
                 if m.active.is_some() {
-                    m.attempt_failed("等不到相機 Wi-Fi", &mut cmds);
+                    m.attempt_failed(text!("wifi_never_came"), &mut cmds);
                     if m.active.is_some() && m.waiting_retry.is_some() {
                         // Keep waiting for Wi-Fi during the next attempt too.
                         m.wait_for_network(&mut cmds);
                     }
                 } else if m.want_online {
                     m.want_online = false;
-                    m.status = "等不到相機 Wi-Fi，請確認相機在「智慧型手機連線」畫面".into();
+                    m.status = text!("wifi_never_came_hint");
                 }
             }
         }
@@ -1266,17 +1403,19 @@ pub fn schedule_print(m: &mut Model) -> Vec<Cmd> {
     let Some((file, _)) = m.print.active.clone() else {
         m.print.open = false;
         m.print.status = if m.print.failed == 0 {
-            format!("列印完成：{} 張", m.print.ok)
+            text!("print_done", m.print.ok)
         } else {
-            format!(
-                "列印結束：成功 {} 張，失敗 {} 張。{}",
-                m.print.ok, m.print.failed, m.print.last_failure
+            text!(
+                "print_summary",
+                m.print.ok,
+                m.print.failed,
+                &m.print.last_failure
             )
         };
         return Vec::new();
     };
     if !m.print.printer_ready {
-        m.print.status = "請連上印表機的 Wi-Fi…".into();
+        m.print.status = text!("print_join_wifi");
         return Vec::new();
     }
     m.next_op += 1;
@@ -1290,7 +1429,8 @@ pub fn schedule_print(m: &mut Model) -> Vec<Cmd> {
 }
 
 /// Picks the next camera command when none is running, in the order connect,
-/// list, downloads, deletes, details for the visible page and its thumbnails.
+/// list, the photo shown large, downloads, deletes, details for the visible
+/// page and its thumbnails.
 pub fn schedule(m: &mut Model) -> Vec<Cmd> {
     if m.inflight.is_some() || m.waiting_retry.is_some() {
         return Vec::new();
@@ -1299,12 +1439,9 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
         m.batch_open = false;
         m.progress.clear();
         m.status = if m.failed == 0 {
-            format!("下載完成：{} 個檔案", m.ok)
+            text!("download_done", m.ok)
         } else {
-            format!(
-                "下載結束：成功 {} 個，失敗 {} 個。{}",
-                m.ok, m.failed, m.last_failure
-            )
+            text!("download_summary", m.ok, m.failed, &m.last_failure)
         };
         m.items_version += 1;
     }
@@ -1317,7 +1454,7 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
         }
         let op = m.op();
         if m.list_wanted || m.busy() {
-            m.status = "正在連線相機…".into();
+            m.status = text!("connecting");
         }
         return vec![Cmd::Open {
             op,
@@ -1326,8 +1463,13 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
     }
     if m.list_wanted {
         let op = m.op();
-        m.status = "讀取檔案清單…".into();
+        m.status = text!("listing");
         return vec![Cmd::List { op }];
+    }
+    let shown = m.preview.as_ref().filter(|p| p.pending()).map(|p| p.handle);
+    if let Some(entry) = shown.and_then(|h| m.entry(h)).cloned() {
+        let op = m.op();
+        return vec![Cmd::Preview { op, entry }];
     }
     while m.active.is_none() {
         let Some(h) = m.queue.pop_front() else { break };
@@ -1353,11 +1495,13 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
     if m.delete_open {
         m.delete_open = false;
         m.status = if m.delete_failed == 0 {
-            format!("已從相機刪除 {} 個檔案", m.delete_ok)
+            text!("delete_done", m.delete_ok)
         } else {
-            format!(
-                "刪除結束：成功 {} 個，失敗 {} 個（{}）",
-                m.delete_ok, m.delete_failed, m.delete_error
+            text!(
+                "delete_summary",
+                m.delete_ok,
+                m.delete_failed,
+                &m.delete_error
             )
         };
     }
@@ -1383,7 +1527,43 @@ pub fn schedule(m: &mut Model) -> Vec<Cmd> {
         let op = m.op();
         return vec![Cmd::Thumb { op, handle: h }];
     }
-    Vec::new()
+    // With files hidden, the details of every file are read in the
+    // background, so hidden files gone from the camera leave the list.
+    if m.hidden.is_empty() || m.hidden_checked || m.list_wanted {
+        return Vec::new();
+    }
+    let unread: Vec<u32> = m
+        .handles
+        .iter()
+        .copied()
+        .filter(|h| !m.entries.contains_key(h))
+        .take(INFO_BATCH)
+        .collect();
+    if !unread.is_empty() {
+        let op = m.op();
+        return vec![Cmd::Info {
+            op,
+            handles: unread,
+        }];
+    }
+    m.hidden_checked = true;
+    let on_camera: BTreeSet<String> = m.entries.values().map(Entry::key).collect();
+    // A card holding none of the saved or hidden files is likely another
+    // card, and its listing says nothing about the hidden ones.
+    let same_card = m
+        .saved
+        .iter()
+        .chain(&m.hidden)
+        .any(|k| on_camera.contains(k));
+    let before = m.hidden.len();
+    if same_card {
+        m.hidden.retain(|k| on_camera.contains(k));
+    }
+    if m.hidden.len() == before {
+        return Vec::new();
+    }
+    m.items_version += 1;
+    vec![Cmd::PersistHidden]
 }
 
 pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
@@ -1402,6 +1582,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     size_known: e.size_known,
                     capture_date: &e.capture_date,
                     saved: m.saved.contains(&e.key()),
+                    hidden: m.hidden.contains(&e.key()),
                     edited: m.edited.matches(e, &m.camera_model),
                     queued: queued(h),
                     thumb: m.thumbs.contains(&h),
@@ -1416,6 +1597,7 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
                     size_known: false,
                     capture_date: "",
                     saved: false,
+                    hidden: false,
                     edited: false,
                     queued: false,
                     thumb: false,
@@ -1451,6 +1633,19 @@ pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
         },
         can_delete: m.can_delete && m.connected,
         deleting: m.delete_queue.len(),
+        preview: m.preview.as_ref().map(|p| {
+            let size = m.entry(p.handle).filter(|e| e.size_known).map(|e| e.size);
+            PreviewView {
+                handle: p.handle,
+                percent: match size {
+                    _ if p.ready => 100,
+                    Some(size) if size > 0 => (p.offset * 99 / size).min(99) as u8,
+                    _ => 0,
+                },
+                path: p.ready.then_some(p.path.as_str()),
+                error: &p.error,
+            }
+        }),
     }
 }
 
@@ -1685,7 +1880,7 @@ mod tests {
             Msg::ChunkFailed {
                 op,
                 handle: 33,
-                error: "reset".into(),
+                error: text!("link_lost", "reset"),
                 link_lost: true,
             },
         );
@@ -1721,7 +1916,7 @@ mod tests {
             },
         );
         assert_eq!(m.finished.len(), 1);
-        assert!(m.status.starts_with("下載完成"), "{}", m.status);
+        assert_eq!(m.status.key, "download_done", "{}", m.status);
         assert!(c.is_empty());
     }
 
@@ -1741,7 +1936,7 @@ mod tests {
             Msg::ChunkFailed {
                 op,
                 handle: 33,
-                error: "相機拒絕傳送".into(),
+                error: text!("camera_refused", "0x1009", "0x2002"),
                 link_lost: false,
             },
         );
@@ -1760,7 +1955,8 @@ mod tests {
             },
         );
         assert!(
-            m.status.contains("成功 1 個，失敗 1 個") && m.status.contains("A.JPG：相機拒絕傳送"),
+            m.status.to_string()
+                == "download_summary(1, 1, file_error(A.JPG, camera_refused(0x1009, 0x2002)))",
             "{}",
             m.status
         );
@@ -1778,7 +1974,7 @@ mod tests {
                 Msg::ChunkFailed {
                     op,
                     handle: 33,
-                    error: "reset".into(),
+                    error: text!("link_lost", "reset"),
                     link_lost: true,
                 },
             );
@@ -1802,7 +1998,7 @@ mod tests {
         }
         assert_eq!(m.failed, 1);
         assert!(m.active.is_none());
-        assert!(m.status.contains("失敗"), "{}", m.status);
+        assert!(m.status.has("file_error"), "{}", m.status);
     }
 
     #[test]
@@ -1815,7 +2011,7 @@ mod tests {
             Msg::ThumbFailed {
                 op,
                 handle: 34,
-                error: "x".into(),
+                error: text!("link_lost", "x"),
                 link_lost: true,
             },
         );
@@ -2037,7 +2233,7 @@ mod tests {
             },
         );
         assert!(
-            m.print.status.contains("40%") && m.print.status.contains("還有 1 張"),
+            m.print.status.to_string() == "print_sending(a.jpg, 40, print_left(1))",
             "{}",
             m.print.status
         );
@@ -2045,7 +2241,7 @@ mod tests {
         let (op, name) = print_op(&c);
         assert_eq!(name, "b.jpg");
         update(&mut m, Msg::Printed { op });
-        assert_eq!(m.print.status, "列印完成：2 張");
+        assert_eq!(m.print.status, text!("print_done", 2u32));
         assert!(!view(&m, 0).print.busy);
     }
 
@@ -2065,7 +2261,7 @@ mod tests {
             &mut m,
             Msg::PrintFailed {
                 op,
-                error: "找不到印表機".into(),
+                error: text!("printer_not_found"),
                 retry: true,
             },
         );
@@ -2083,14 +2279,14 @@ mod tests {
             &mut m,
             Msg::PrintFailed {
                 op,
-                error: "印表機錯誤 0xFF0001".into(),
+                error: text!("printer_error", "0xFF0001"),
                 retry: false,
             },
         );
         assert!(c.is_empty());
         assert_eq!((m.print.ok, m.print.failed), (0, 3));
         assert!(
-            m.print.status.contains("a.jpg：印表機錯誤"),
+            m.print.status.has("printer_error") && m.print.status.to_string().contains("a.jpg"),
             "{}",
             m.print.status
         );
@@ -2111,7 +2307,7 @@ mod tests {
         assert!(c
             .iter()
             .all(|c| !matches!(c, Cmd::Close | Cmd::Print { .. })));
-        assert!(m.print.status.contains("下載完再列印"));
+        assert_eq!(m.print.status.key, "print_after_download");
         assert!(m.want_online);
     }
 
@@ -2142,12 +2338,16 @@ mod tests {
             Msg::DeleteFailed {
                 op,
                 handle: 33,
-                error: "相機拒絕（0x2002）".into(),
+                error: text!("delete_refused", "0x2002"),
                 link_lost: false,
                 refused_all: false,
             },
         );
-        assert!(m.status.contains("成功 1 個，失敗 1 個"), "{}", m.status);
+        assert!(
+            m.status.to_string().starts_with("delete_summary(1, 1,"),
+            "{}",
+            m.status
+        );
         assert!(view(&m, 0)
             .items
             .unwrap()
@@ -2173,7 +2373,7 @@ mod tests {
             Msg::DeleteFailed {
                 op,
                 handle: 34,
-                error: "相機不允許刪除".into(),
+                error: text!("delete_denied"),
                 link_lost: false,
                 refused_all: true,
             },
@@ -2183,7 +2383,7 @@ mod tests {
         assert_eq!(m.delete_failed, 2);
         let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![33] }));
         assert!(c.iter().all(|c| !matches!(c, Cmd::Delete { .. })));
-        assert!(m.status.contains("不允許刪除"));
+        assert_eq!(m.status.key, "delete_not_allowed");
     }
 
     #[test]
@@ -2192,6 +2392,158 @@ mod tests {
         m.can_delete = false;
         let c = update(&mut m, Msg::Ui(UiMsg::Delete { handles: vec![33] }));
         assert!(c.iter().all(|c| !matches!(c, Cmd::Delete { .. })));
+    }
+
+    #[test]
+    fn preview_read_until_ready() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Preview { handle: Some(33) }));
+        let Cmd::Preview {
+            op,
+            entry: ref shown,
+        } = c[0]
+        else {
+            panic!("expected Preview, got {c:?}")
+        };
+        assert_eq!(shown.handle, 33);
+        let c = update(
+            &mut m,
+            Msg::PreviewChunk {
+                op,
+                handle: 33,
+                offset: 5,
+            },
+        );
+        assert_eq!(view(&m, 0).preview.unwrap().percent, 49);
+        let Cmd::Preview { op, .. } = c[0] else {
+            panic!("expected Preview, got {c:?}")
+        };
+        let c = update(
+            &mut m,
+            Msg::PreviewReady {
+                op,
+                handle: 33,
+                path: "/p/33.jpg".into(),
+            },
+        );
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Preview { .. })), "{c:?}");
+        let v = view(&m, 0).preview.unwrap();
+        assert_eq!((v.percent, v.path), (100, Some("/p/33.jpg")));
+        assert!(m.finished.is_empty() && !m.saved.contains(&entry(33, "A.JPG").key()));
+    }
+
+    #[test]
+    fn preview_read_between_download_chunks() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        let Cmd::Read { op, .. } = c[0] else {
+            panic!("expected Read, got {c:?}")
+        };
+        let c = update(&mut m, Msg::Ui(UiMsg::Preview { handle: Some(33) }));
+        assert!(c.is_empty(), "{c:?}");
+        let c = update(
+            &mut m,
+            Msg::Chunk {
+                op,
+                handle: 33,
+                offset: 3,
+            },
+        );
+        assert!(matches!(c[0], Cmd::Preview { .. }), "{c:?}");
+    }
+
+    #[test]
+    fn preview_refused_for_raw_and_closed_without_handle() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Preview { handle: Some(34) }));
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Preview { .. })), "{c:?}");
+        assert!(!view(&m, 0).preview.unwrap().error.is_empty());
+        update(&mut m, Msg::Ui(UiMsg::Preview { handle: None }));
+        assert!(view(&m, 0).preview.is_none());
+    }
+
+    #[test]
+    fn preview_read_again_after_link_lost() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(&mut m, Msg::Ui(UiMsg::Preview { handle: Some(33) }));
+        let Cmd::Preview { op, .. } = c[0] else {
+            panic!("expected Preview, got {c:?}")
+        };
+        let c = update(
+            &mut m,
+            Msg::PreviewFailed {
+                op,
+                handle: 33,
+                error: text!("link_lost", "reset"),
+                link_lost: true,
+            },
+        );
+        assert!(c.iter().any(|c| matches!(c, Cmd::Open { .. })), "{c:?}");
+        assert!(m.preview.as_ref().unwrap().pending());
+    }
+
+    #[test]
+    fn hidden_marked_and_shown_again() {
+        let mut m = connected_model();
+        settle(&mut m);
+        let c = update(
+            &mut m,
+            Msg::Ui(UiMsg::Hide {
+                handles: vec![33],
+                hidden: true,
+            }),
+        );
+        assert!(c.contains(&Cmd::PersistHidden), "{c:?}");
+        let items = view(&m, 0).items.unwrap();
+        assert!(items.iter().any(|i| i.handle == 33 && i.hidden));
+        assert!(items.iter().any(|i| i.handle == 34 && !i.hidden));
+        update(
+            &mut m,
+            Msg::Ui(UiMsg::Hide {
+                handles: vec![33],
+                hidden: false,
+            }),
+        );
+        assert!(m.hidden.is_empty());
+    }
+
+    #[test]
+    fn hidden_dropped_once_gone_from_camera() {
+        let mut m = connected_model();
+        settle(&mut m);
+        m.hidden = [entry(33, "A.JPG").key(), "GONE.JPG|10".into()].into();
+        let c = update(&mut m, Msg::Ui(UiMsg::Visible { from: 0, to: 1 }));
+        assert!(c.contains(&Cmd::PersistHidden), "{c:?}");
+        assert_eq!(m.hidden, [entry(33, "A.JPG").key()].into());
+    }
+
+    #[test]
+    fn hidden_kept_while_details_unread() {
+        let mut m = connected_model();
+        settle(&mut m);
+        m.hidden = [entry(33, "A.JPG").key(), "GONE.JPG|10".into()].into();
+        m.handles.push(99);
+        m.thumb_failed.insert(99);
+        let c = update(&mut m, Msg::Ui(UiMsg::Visible { from: 0, to: 0 }));
+        assert!(
+            matches!(&c[0], Cmd::Info { handles, .. } if handles == &vec![99]),
+            "{c:?}"
+        );
+        assert_eq!(m.hidden.len(), 2);
+    }
+
+    #[test]
+    fn hidden_kept_for_another_card() {
+        let mut m = connected_model();
+        settle(&mut m);
+        m.hidden = ["OTHER.JPG|10".into()].into();
+        let c = update(&mut m, Msg::Ui(UiMsg::Visible { from: 0, to: 1 }));
+        assert!(!c.contains(&Cmd::PersistHidden), "{c:?}");
+        assert_eq!(m.hidden.len(), 1);
     }
 
     #[test]
@@ -2205,5 +2557,18 @@ mod tests {
         );
         let m: UiMsg = serde_json::from_str(r#"{"type":"visible","from":3,"to":20}"#).unwrap();
         assert_eq!(m, UiMsg::Visible { from: 3, to: 20 });
+        let m: UiMsg = serde_json::from_str(r#"{"type":"preview","handle":5}"#).unwrap();
+        assert_eq!(m, UiMsg::Preview { handle: Some(5) });
+        let m: UiMsg = serde_json::from_str(r#"{"type":"preview"}"#).unwrap();
+        assert_eq!(m, UiMsg::Preview { handle: None });
+        let m: UiMsg =
+            serde_json::from_str(r#"{"type":"hide","handles":[7],"hidden":true}"#).unwrap();
+        assert_eq!(
+            m,
+            UiMsg::Hide {
+                handles: vec![7],
+                hidden: true
+            }
+        );
     }
 }

@@ -7,6 +7,8 @@ use crate::core::{self, Cmd, Entry, Model, Msg, UiMsg};
 use crate::print_image;
 use crate::ptpip::{Error, PTPIP_PORT};
 use crate::selphy::{self, PrinterOptions};
+use crate::text;
+use crate::text::Text;
 use log::{debug, error, info, warn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -26,8 +28,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(4);
 /// Thumbnails kept in memory before the lowest handles are dropped.
 const KEPT_THUMBS: usize = 1500;
-const SAVED_FILE: &str = "saved.txt";
-const SAVED_FILE_TEMP: &str = "saved.txt.tmp";
+const SAVED: KeyList = KeyList {
+    file: "saved.txt",
+    name: "saved list",
+};
+const HIDDEN: KeyList = KeyList {
+    file: "hidden.txt",
+    name: "hidden list",
+};
+const PREVIEW_DIR: &str = "preview";
 
 /// Engine settings. `data_home` holds the partial downloads and the saved
 /// list, and `timer_scale` multiplies every timer so tests can run fast.
@@ -77,7 +86,12 @@ impl Engine {
         if let Err(error) = fs::create_dir_all(config.data_home.join("partial")) {
             error!("Failed to create the download folder due to {error}");
         }
-        let model = Arc::new(Mutex::new(Model::new(load_saved(&config.data_home))));
+        if let Err(error) = fs::create_dir_all(config.data_home.join(PREVIEW_DIR)) {
+            error!("Failed to create the preview folder due to {error}");
+        }
+        let mut model = Model::new(load_keys(&config.data_home, SAVED));
+        model.hidden = load_keys(&config.data_home, HIDDEN);
+        let model = Arc::new(Mutex::new(model));
         let thumbs: Thumbs = Arc::default();
         let (tx, rx) = channel::<Event>();
         let (ctx, crx) = channel::<Cmd>();
@@ -191,7 +205,11 @@ impl UpdateLoop {
                 // The saved list is written before the lock is released, so
                 // whoever sees a file as saved can count on the list on disk.
                 if cmds.contains(&Cmd::PersistSaved) {
-                    save_saved(&self.config.data_home, &m.saved);
+                    save_keys(&self.config.data_home, SAVED, &m.saved);
+                }
+                if cmds.contains(&Cmd::PersistHidden) {
+                    info!("Hidden list now holds {} files", m.hidden.len());
+                    save_keys(&self.config.data_home, HIDDEN, &m.hidden);
                 }
                 (
                     cmds,
@@ -217,7 +235,7 @@ impl UpdateLoop {
                                 let _ = tx.send(Event::Msg(timer.into_msg()));
                             });
                     }
-                    Cmd::PersistSaved => {}
+                    Cmd::PersistSaved | Cmd::PersistHidden => {}
                     Cmd::CancelPrint => self.printing.cancel.store(true, Ordering::Relaxed),
                     c @ Cmd::Print { .. } => {
                         self.printing.cancel.store(false, Ordering::Relaxed);
@@ -277,18 +295,15 @@ impl PrintExecutor {
             stage: PrintStage::Preparing,
         });
         let jpeg = match fs::read(&file.path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| print_image::prepare(&b, paper, file.layout).map_err(|e| e.to_string()))
+            .map_err(print_image::PrepareError::from)
+            .and_then(|b| print_image::prepare(&b, paper, file.layout))
         {
             Ok(j) => j,
-            Err(error) => {
-                error!(
-                    "Failed to prepare {} for printing due to {error}",
-                    file.name
-                );
+            Err(e) => {
+                error!("Failed to prepare {} for printing due to {e}", file.name);
                 return self.send(Msg::PrintFailed {
                     op,
-                    error,
+                    error: e.text(),
                     retry: false,
                 });
             }
@@ -320,7 +335,7 @@ impl PrintExecutor {
                     _ if retry => warn!("Failed to print {} due to {e}, retrying", file.name),
                     _ => error!("Failed to print {} due to {e}", file.name),
                 }
-                let error = e.to_string();
+                let error = e.text();
                 self.send(Msg::PrintFailed { op, error, retry });
             }
         }
@@ -355,8 +370,13 @@ impl Executor {
                 Cmd::Info { op, handles } => self.info(op, handles),
                 Cmd::Thumb { op, handle } => self.thumb(op, handle),
                 Cmd::Read { op, entry } => self.read(op, &entry),
+                Cmd::Preview { op, entry } => self.preview(op, &entry),
                 Cmd::Delete { op, handle } => self.delete(op, handle),
-                Cmd::After { .. } | Cmd::PersistSaved | Cmd::Print { .. } | Cmd::CancelPrint => {}
+                Cmd::After { .. }
+                | Cmd::PersistSaved
+                | Cmd::PersistHidden
+                | Cmd::Print { .. }
+                | Cmd::CancelPrint => {}
             }
         }
         self.close();
@@ -365,7 +385,7 @@ impl Executor {
     fn open(&mut self, op: u64, hosts: Vec<String>) {
         self.close();
         let mut tried: Vec<String> = Vec::new();
-        let mut last = String::from("找不到相機");
+        let mut last = text!("camera_not_found");
         let mut candidates = hosts;
         if candidates.is_empty() {
             candidates.push(DEFAULT_HOST.into());
@@ -400,7 +420,7 @@ impl Executor {
                     }
                     Err(e) => {
                         warn!("Failed to open the camera at {host} due to {e}, skipped");
-                        last = e.to_string();
+                        last = camera_error(&e);
                     }
                 }
             }
@@ -413,7 +433,7 @@ impl Executor {
         let Some(cam) = self.camera.as_mut() else {
             return self.send(Msg::ListFailed {
                 op,
-                error: "沒有連線".into(),
+                error: text!("not_connected"),
             });
         };
         match cam.list_handles() {
@@ -427,7 +447,7 @@ impl Executor {
                 self.close();
                 self.send(Msg::ListFailed {
                     op,
-                    error: e.to_string(),
+                    error: camera_error(&e),
                 });
             }
         }
@@ -440,7 +460,7 @@ impl Executor {
             let Some(cam) = self.camera.as_mut() else {
                 return self.send(Msg::InfoFailed {
                     op,
-                    error: "沒有連線".into(),
+                    error: text!("not_connected"),
                 });
             };
             match cam.object_info(h) {
@@ -452,7 +472,7 @@ impl Executor {
                     capture_date: oi.capture_date.clone(),
                 }),
                 Ok(_) => skipped.push(h),
-                Err(Error::Io(e)) => {
+                Err(e @ Error::Io(_)) => {
                     self.close();
                     // What was read before the link dropped is kept.
                     if !entries.is_empty() {
@@ -464,7 +484,7 @@ impl Executor {
                     }
                     return self.send(Msg::InfoFailed {
                         op,
-                        error: e.to_string(),
+                        error: camera_error(&e),
                     });
                 }
                 Err(e) => {
@@ -485,7 +505,7 @@ impl Executor {
             return self.send(Msg::ThumbFailed {
                 op,
                 handle,
-                error: "沒有連線".into(),
+                error: text!("not_connected"),
                 link_lost: true,
             });
         };
@@ -510,7 +530,7 @@ impl Executor {
                 self.send(Msg::ThumbFailed {
                     op,
                     handle,
-                    error: e.to_string(),
+                    error: camera_error(&e),
                     link_lost,
                 });
             }
@@ -523,7 +543,7 @@ impl Executor {
             return self.send(Msg::DeleteFailed {
                 op,
                 handle,
-                error: "沒有連線".into(),
+                error: text!("not_connected"),
                 link_lost: true,
                 refused_all: false,
             });
@@ -541,10 +561,10 @@ impl Executor {
                     rc::OPERATION_NOT_SUPPORTED | rc::ACCESS_DENIED | rc::STORE_READ_ONLY
                 );
                 let why = match code {
-                    rc::OBJECT_WRITE_PROTECTED => "檔案有保護".to_string(),
-                    rc::OPERATION_NOT_SUPPORTED => "相機不支援刪除".to_string(),
-                    rc::ACCESS_DENIED | rc::STORE_READ_ONLY => "相機不允許刪除".to_string(),
-                    c => format!("相機拒絕（0x{c:04X}）"),
+                    rc::OBJECT_WRITE_PROTECTED => text!("delete_protected"),
+                    rc::OPERATION_NOT_SUPPORTED => text!("delete_unsupported"),
+                    rc::ACCESS_DENIED | rc::STORE_READ_ONLY => text!("delete_denied"),
+                    c => text!("delete_refused", format!("0x{c:04X}")),
                 };
                 self.send(Msg::DeleteFailed {
                     op,
@@ -563,7 +583,7 @@ impl Executor {
                 self.send(Msg::DeleteFailed {
                     op,
                     handle,
-                    error: e.to_string(),
+                    error: camera_error(&e),
                     link_lost,
                     refused_all: false,
                 });
@@ -612,13 +632,68 @@ impl Executor {
         }
     }
 
+    /// Reads the photo shown large into the preview folder, which keeps only
+    /// that one file.
+    fn preview(&mut self, op: u64, e: &Entry) {
+        let path = preview_path(&self.config.data_home, e);
+        let dir = self.config.data_home.join(PREVIEW_DIR);
+        if let (false, Ok(old)) = (path.exists(), fs::read_dir(&dir)) {
+            for file in old.flatten() {
+                if let Err(error) = fs::remove_file(file.path()) {
+                    warn!("Failed to remove an old preview due to {error}, ignored");
+                }
+            }
+        }
+        match self.read_once(e, &path) {
+            Ok(Some(offset)) => self.send(Msg::PreviewChunk {
+                op,
+                handle: e.handle,
+                offset,
+            }),
+            Ok(None) => self.send(Msg::PreviewReady {
+                op,
+                handle: e.handle,
+                path: path.to_string_lossy().into_owned(),
+            }),
+            Err(ReadError::Camera { error, link_lost }) => {
+                if link_lost {
+                    warn!("Failed to preview {} due to {error}, retrying", e.filename);
+                    self.close();
+                } else {
+                    warn!("Failed to preview {} due to {error}, skipped", e.filename);
+                }
+                self.send(Msg::PreviewFailed {
+                    op,
+                    handle: e.handle,
+                    error: describe_read_error(&error, &e.filename),
+                    link_lost,
+                });
+            }
+            Err(ReadError::Local(error)) => {
+                error!(
+                    "Failed to store the preview of {} due to {error}",
+                    e.filename
+                );
+                self.send(Msg::PreviewFailed {
+                    op,
+                    handle: e.handle,
+                    error,
+                    link_lost: false,
+                });
+            }
+        }
+    }
+
     /// Appends one chunk to `part`. It returns the new offset while more is to
     /// come and `None` once the file is complete.
     fn read_once(&mut self, e: &Entry, part: &Path) -> Result<Option<u64>, ReadError> {
         let mut offset = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
         if e.size_known && offset > e.size {
             if let Err(error) = fs::remove_file(part) {
-                return Err(ReadError::Local(format!("無法刪除暫存檔：{error}")));
+                return Err(ReadError::Local(text!(
+                    "temp_remove_failed",
+                    error.to_string()
+                )));
             }
             offset = 0;
         }
@@ -627,7 +702,7 @@ impl Executor {
         }
         let Some(cam) = self.camera.as_mut() else {
             return Err(ReadError::Camera {
-                error: Error::Protocol("沒有連線".into()),
+                error: Error::Protocol("not connected".into()),
                 link_lost: true,
             });
         };
@@ -643,10 +718,10 @@ impl Executor {
                 .create(true)
                 .append(true)
                 .open(part)
-                .map_err(|x| ReadError::Local(format!("無法寫入暫存檔：{x}")))?;
+                .map_err(|x| ReadError::Local(text!("temp_open_failed", x.to_string())))?;
             f.write_all(&chunk)
                 .and_then(|()| f.flush())
-                .map_err(|x| ReadError::Local(format!("寫入失敗：{x}")))?;
+                .map_err(|x| ReadError::Local(text!("temp_write_failed", x.to_string())))?;
             offset += chunk.len() as u64;
         }
         let eof = chunk.is_empty()
@@ -657,7 +732,7 @@ impl Executor {
         }
         if e.size_known && offset != e.size {
             return Err(ReadError::Camera {
-                error: Error::Protocol(format!("檔案大小不符（{offset} / {}）", e.size)),
+                error: Error::Protocol(format!("size mismatch ({offset} of {})", e.size)),
                 link_lost: false,
             });
         }
@@ -667,25 +742,33 @@ impl Executor {
 
 /// Why a chunk was not stored. A camera error says whether the link was lost,
 /// which makes reconnecting worth it, and a local error is the phone's storage.
+/// A list of file keys kept in `file` under the data folder, called `name` in
+/// the log.
+#[derive(Debug, Clone, Copy)]
+struct KeyList {
+    file: &'static str,
+    name: &'static str,
+}
+
 enum ReadError {
     Camera { error: Error, link_lost: bool },
-    Local(String),
+    Local(Text),
 }
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Reads the keys of files already in the gallery. A missing or unreadable
-/// list starts empty.
-fn load_saved(data_home: &Path) -> BTreeSet<String> {
-    try_load_saved(data_home)
-        .inspect_err(|error| warn!("Failed to load the saved list due to {error}, skipped"))
+/// Reads a list of file keys, such as the files already in the gallery or
+/// the hidden ones. A missing or unreadable list starts empty.
+fn load_keys(data_home: &Path, list: KeyList) -> BTreeSet<String> {
+    try_load_keys(data_home, list)
+        .inspect_err(|error| warn!("Failed to load the {} due to {error}, skipped", list.name))
         .unwrap_or_default()
 }
 
-fn try_load_saved(data_home: &Path) -> io::Result<BTreeSet<String>> {
-    let text = match fs::read_to_string(data_home.join(SAVED_FILE)) {
+fn try_load_keys(data_home: &Path, list: KeyList) -> io::Result<BTreeSet<String>> {
+    let text = match fs::read_to_string(data_home.join(list.file)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         other => other?,
     };
@@ -696,21 +779,21 @@ fn try_load_saved(data_home: &Path) -> io::Result<BTreeSet<String>> {
         .collect())
 }
 
-/// Writes the saved list atomically, so a crash never leaves half a list.
-fn save_saved(data_home: &Path, saved: &BTreeSet<String>) {
-    if let Err(error) = try_save_saved(data_home, saved) {
-        error!("Failed to save the saved list due to {error}");
+/// Writes a list of file keys atomically, so a crash never leaves half a list.
+fn save_keys(data_home: &Path, list: KeyList, keys: &BTreeSet<String>) {
+    if let Err(error) = try_save_keys(data_home, list, keys) {
+        error!("Failed to save the {} due to {error}", list.name);
     }
 }
 
-fn try_save_saved(data_home: &Path, saved: &BTreeSet<String>) -> io::Result<()> {
-    let temp = data_home.join(SAVED_FILE_TEMP);
+fn try_save_keys(data_home: &Path, list: KeyList, keys: &BTreeSet<String>) -> io::Result<()> {
+    let temp = data_home.join(format!("{}.tmp", list.file));
     let mut f = File::create(&temp)?;
-    for key in saved {
+    for key in keys {
         writeln!(f, "{key}")?;
     }
     f.sync_all()?;
-    fs::rename(&temp, data_home.join(SAVED_FILE))?;
+    fs::rename(&temp, data_home.join(list.file))?;
     File::open(data_home)?.sync_all()
 }
 
@@ -721,6 +804,23 @@ fn remove_print_copy(path: &str) {
 }
 
 pub fn partial_path(data_home: impl AsRef<Path>, e: &Entry) -> PathBuf {
+    data_home
+        .as_ref()
+        .join("partial")
+        .join(format!("{}.part", stored_name(e)))
+}
+
+/// The preview file of `e`, named like its partial download.
+pub fn preview_path(data_home: impl AsRef<Path>, e: &Entry) -> PathBuf {
+    data_home
+        .as_ref()
+        .join(PREVIEW_DIR)
+        .join(format!("{}.jpg", stored_name(e)))
+}
+
+/// Names a local copy of `e` by handle, size and the file name with anything
+/// unusual replaced, so it is unique and safe on any file system.
+fn stored_name(e: &Entry) -> String {
     let safe: String = e
         .filename
         .chars()
@@ -732,25 +832,31 @@ pub fn partial_path(data_home: impl AsRef<Path>, e: &Entry) -> PathBuf {
             }
         })
         .collect();
-    data_home
-        .as_ref()
-        .join("partial")
-        .join(format!("{}_{}_{safe}.part", e.handle, e.size))
+    format!("{}_{}_{safe}", e.handle, e.size)
 }
 
 /// Gives a short reason for the status line, while the log keeps the codes.
-fn describe_read_error(e: &Error, filename: &str) -> String {
+fn describe_read_error(e: &Error, filename: &str) -> Text {
     match e {
-        Error::Io(x) => format!("連線中斷（{x}）"),
-        Error::Response { op, code } => {
-            let raw = filename.to_ascii_uppercase().ends_with(".ARW");
-            let hint = if raw {
-                "，這台相機的手機傳輸可能不提供 RAW 檔"
-            } else {
-                ""
-            };
-            format!("相機拒絕傳送（0x{op:04X} 回應 0x{code:04X}）{hint}")
-        }
-        other => other.to_string(),
+        Error::Response { op, code } if filename.to_ascii_uppercase().ends_with(".ARW") => text!(
+            "camera_refused_raw",
+            format!("0x{op:04X}"),
+            format!("0x{code:04X}")
+        ),
+        other => camera_error(other),
+    }
+}
+
+/// Says what went wrong with the camera, keeping its codes and system errors
+/// as they are.
+fn camera_error(e: &Error) -> Text {
+    match e {
+        Error::Io(x) => text!("link_lost", x.to_string()),
+        Error::Response { op, code } => text!(
+            "camera_refused",
+            format!("0x{op:04X}"),
+            format!("0x{code:04X}")
+        ),
+        other => text!("camera_error", other.to_string()),
     }
 }
