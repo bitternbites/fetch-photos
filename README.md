@@ -1,6 +1,6 @@
 # fetch-photos
 
-A Rust + Kotlin Android app that pulls photos from a Sony ZV-E10 over Wi-Fi, replacing Imaging Edge Mobile with resumable downloads and Lightcraft edit tracking.
+A Rust + Kotlin Android app that pulls photos from a Sony ZV-E10 over Wi-Fi, replacing Imaging Edge Mobile with resumable downloads, burst grouping, and Lightcraft edit tracking.
 
 ## Install
 
@@ -30,11 +30,28 @@ Tap thumbnails to select, then **下載** (download). Files land in the gallery 
 
 Downloads run in a foreground service. A dropped link reconnects and resumes from the last chunk (up to 8 attempts); a file the camera refuses fails at once with the camera's response code in the status and log.
 
-### 3. Lightcraft edits
+### 3. Group bursts
+
+The grid stays one continuous grid: a group takes a single cell, its newest photo with a **+N** badge. Tap the cell to open the group, where **選這組** (select group) selects all of it; Back returns to the grid. Time decides the groups first, thumbnails second:
+
+1. Shots within the burst gap are one group.
+2. Inside a burst, a large thumbnail difference starts a new group (the scene changed).
+3. After a pause of up to 30 s, a shot with a similar thumbnail joins the previous group.
+4. The ARW and JPG of one shot always stay together.
+
+Similarity is a 64-bit dHash of the camera's thumbnail, compared by Hamming distance. Settings live under **分組** (grouping):
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| Grouping | on | Turn grouping off to show a flat grid |
+| Burst gap | 2.0 s | 0.5–10 s; shots this close are one burst |
+| Scene change | Normal | Loose (≤ 16 bits), Normal (≤ 11 bits), Strict (≤ 7 bits) |
+
+### 4. Lightcraft edits
 
 With photo access granted, the app reads gallery images saved by [Lightcraft](https://f-droid.org/packages/io.github.artcraftandroid.lightcraft/) and matches them to camera files by EXIF capture time and camera model, falling back to the file name stem. Exports made with metadata turned off, or edits never exported, cannot be matched.
 
-### 4. Logs
+### 5. Logs
 
 **記錄** (log) shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
 
@@ -100,7 +117,7 @@ Without either, CI signs with a throwaway key and the APK will not install over 
 ## Architecture
 
 - **Rust core, Kotlin shell**: All transfer logic is in `rust/fetch-photos`; the Android app (Jetpack Compose, Material 3 with dynamic color) only draws the view and makes system calls (Wi-Fi, gallery, notifications) over JNI.
-- **Model-View-Update**: `core::update(&mut Model, Msg) -> Vec<Cmd>` is pure and owns the download queue, retries, resume, paging, and edit matching. `runtime.rs` executes `Cmd`s on a camera thread and timers, one camera operation in flight at a time.
+- **Model-View-Update**: `core::update(&mut Model, Msg) -> Vec<Cmd>` is pure and owns the download queue, retries, resume, paging, grouping, and edit matching. `runtime.rs` executes `Cmd`s on a camera thread and timers, one camera operation in flight at a time.
 - **Protocol layer**:
   - Discovery: Wi-Fi Direct, SSDP, then `dd.xml`.
   - PTP/IP on TCP 15740: command and event channels, probe keepalive.
@@ -122,8 +139,8 @@ The camera protocol is undocumented and was learned from public research. A firm
 
 ## Roadmap
 
-- Group bursts and similar shots.
-- Print on a Canon SELPHY QX20.
+- Tune grouping thresholds on real bird bursts.
+- Pick the sharpest frame of each group.
 
 ## License
 

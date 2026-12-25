@@ -15,6 +15,21 @@ class Prefs(context: Context) {
         get() = sp.getString("password", "") ?: ""
         set(v) = sp.edit().putString("password", v).apply()
 
+    /** Group neighbouring shots in the grid. */
+    var groupEnabled: Boolean
+        get() = sp.getBoolean("groupEnabled", true)
+        set(v) = sp.edit().putBoolean("groupEnabled", v).apply()
+
+    /** Shots this close in time are one burst. */
+    var groupGapMs: Long
+        get() = sp.getLong("groupGapMs", 2_000)
+        set(v) = sp.edit().putLong("groupGapMs", v).apply()
+
+    /** "loose", "normal" or "strict": how alike thumbnails must be to stay in one group. */
+    var groupStrictness: String
+        get() = sp.getString("groupStrictness", "normal") ?: "normal"
+        set(v) = sp.edit().putString("groupStrictness", v).apply()
+
     /** A stable 16-byte GUID so the camera sees the same phone every time. */
     val guid: ByteArray
         get() {

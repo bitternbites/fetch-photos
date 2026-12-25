@@ -355,6 +355,7 @@ impl Executor {
         };
         match cam.thumb(handle) {
             Ok(bytes) => {
+                let hash = crate::similar::thumb_hash(&bytes);
                 {
                     let mut t = guard(&self.thumbs);
                     if t.len() >= KEPT_THUMBS {
@@ -362,7 +363,7 @@ impl Executor {
                     }
                     t.insert(handle, bytes);
                 }
-                self.send(Msg::ThumbLoaded { op, handle });
+                self.send(Msg::ThumbLoaded { op, handle, hash });
             }
             Err(e) => {
                 let link_lost = matches!(e, Error::Io(_));

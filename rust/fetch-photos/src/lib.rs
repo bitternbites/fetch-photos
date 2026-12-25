@@ -8,6 +8,7 @@ pub mod ptp;
 pub mod ptpip;
 pub mod qr;
 pub mod runtime;
+pub mod similar;
 pub mod ssdp;
 
 #[cfg(target_os = "android")]
