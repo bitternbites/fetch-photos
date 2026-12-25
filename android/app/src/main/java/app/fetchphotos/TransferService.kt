@@ -112,6 +112,8 @@ class TransferService : Service(), CameraNetwork.Listener {
         net = CameraNetwork(this)
         getSystemService(NotificationManager::class.java)
             .createNotificationChannel(NotificationChannel(CHANNEL, "傳輸", NotificationManager.IMPORTANCE_LOW))
+        val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+        log("Fetch Photos $version (Android ${Build.VERSION.RELEASE}, ${Build.MODEL})")
         engine = Native.engineStart(filesDir.absolutePath, prefs.guid, "Fetch Photos ${Build.MODEL}")
         main.post(poller)
         rescanEdits()

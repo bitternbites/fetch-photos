@@ -14,6 +14,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Version
+        # The only version is the crate's SemVer version in Cargo.toml. A release is
+        # published only when that version has no tag yet, so bump it to release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' rust/fetch-photos/Cargo.toml | head -1)
+          if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Cargo.toml version '$version' is not SemVer" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already released: this build is not published."
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH=true" >> "$GITHUB_ENV"
+          fi
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -29,32 +48,56 @@ jobs:
         working-directory: rust/fetch-photos
         run: cargo test
 
+      - name: Signing tool tests
+        working-directory: rust/signing-key
+        run: cargo test
+
       - name: Build native library
         working-directory: rust/fetch-photos
         # The runner image sets ANDROID_NDK_ROOT; cargo-ndk picks it up.
         run: cargo ndk -t arm64-v8a -t armeabi-v7a -o ../../android/app/src/main/jniLibs build --release --lib
 
       - name: Signing key
+        # Every release must be signed with the same key, or Android refuses to install
+        # it over the previous one. Either secret gives a fixed key:
+        #   FETCH_PHOTOS_SIGNING_SEED: 32 random bytes as base64 (`openssl rand -base64 32`);
+        #     rust/signing-key derives the same key and certificate from it on each run,
+        #     so nothing else is stored.
+        #   FETCH_PHOTOS_KEYSTORE_B64 + FETCH_PHOTOS_KEYSTORE_PASSWORD: your own keystore.
         env:
           KEYSTORE_B64: ${{ secrets.FETCH_PHOTOS_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FETCH_PHOTOS_KEYSTORE_PASSWORD }}
+          FETCH_PHOTOS_SIGNING_SEED: ${{ secrets.FETCH_PHOTOS_SIGNING_SEED }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/fetch-photos.jks"
             echo "FETCH_PHOTOS_KEYSTORE=$RUNNER_TEMP/fetch-photos.jks" >> "$GITHUB_ENV"
+            echo "FETCH_PHOTOS_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "Signing with the keystore secret."
+          elif [ -n "$FETCH_PHOTOS_SIGNING_SEED" ]; then
+            # Fails the build if the seed is not 44 base64 characters (32 bytes).
+            cargo run --quiet --release --manifest-path rust/signing-key/Cargo.toml -- \
+              "$RUNNER_TEMP/key.pem" "$RUNNER_TEMP/cert.pem"
+            pw=$(openssl rand -hex 16)
+            echo "::add-mask::$pw"
+            openssl pkcs12 -export -inkey "$RUNNER_TEMP/key.pem" -in "$RUNNER_TEMP/cert.pem" \
+              -name fetch-photos -out "$RUNNER_TEMP/fetch-photos.p12" -passout "pass:$pw"
+            rm -f "$RUNNER_TEMP/key.pem"
+            echo "FETCH_PHOTOS_KEYSTORE=$RUNNER_TEMP/fetch-photos.p12" >> "$GITHUB_ENV"
+            echo "FETCH_PHOTOS_KEYSTORE_PASSWORD=$pw" >> "$GITHUB_ENV"
+            echo "Signing with the key derived from FETCH_PHOTOS_SIGNING_SEED."
           else
-            echo "No signing secret: building with a throwaway debug key."
+            echo "::warning::No signing secret: this APK uses a throwaway key and will not install over another build."
           fi
 
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build APK
         working-directory: android
-        env:
-          FETCH_PHOTOS_KEYSTORE_PASSWORD: ${{ secrets.FETCH_PHOTOS_KEYSTORE_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/fetch-photos-${GITHUB_RUN_NUMBER}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/fetch-photos-v${VERSION}.apk"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -62,10 +105,13 @@ jobs:
           path: ${{ runner.temp }}/fetch-photos-*.apk
 
       - name: Publish release
+        if: env.PUBLISH == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" "$RUNNER_TEMP/fetch-photos-${GITHUB_RUN_NUMBER}.apk" \
-            --title "Fetch Photos build ${GITHUB_RUN_NUMBER}" \
-            --notes "Built from ${GITHUB_SHA}" --latest
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          notes=$(awk -v v="$VERSION" '$0 ~ "^## " {p = ($2 == v)} p && $0 !~ "^## " {print}' CHANGELOG.md)
+          gh release create "v${VERSION}" "$RUNNER_TEMP/fetch-photos-v${VERSION}.apk" \
+            --title "Fetch Photos v${VERSION}" \
+            --notes "${notes:-Built from ${GITHUB_SHA}}" --target "$GITHUB_SHA" $prerelease

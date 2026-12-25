@@ -4,6 +4,20 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The app's version is the Rust crate's SemVer version (rust/fetch-photos/Cargo.toml),
+// so the library, the APK and the release tag always agree.
+val appVersion: String = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
+    .find(rootProject.file("../rust/fetch-photos/Cargo.toml").readText())
+    ?.groupValues?.get(1)
+    ?: error("no version in Cargo.toml")
+val appVersionCode: Int = run {
+    val m = Regex("""^(\d+)\.(\d+)\.(\d+)(-.+)?$""").matchEntire(appVersion)
+        ?: error("version $appVersion is not SemVer")
+    val (major, minor, patch) = m.destructured
+    require(minor.toInt() < 1000 && patch.toInt() < 1000) { "minor and patch must be below 1000" }
+    major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+}
+
 val keystorePath: String? = System.getenv("FETCH_PHOTOS_KEYSTORE")
 
 android {
@@ -14,8 +28,8 @@ android {
         applicationId = "app.fetchphotos"
         minSdk = 29
         targetSdk = 35
-        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "0.1.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
+        versionCode = appVersionCode
+        versionName = appVersion
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
@@ -23,6 +37,7 @@ android {
         if (keystorePath != null) {
             create("release") {
                 storeFile = file(keystorePath)
+                if (keystorePath.endsWith(".p12")) storeType = "PKCS12"
                 storePassword = System.getenv("FETCH_PHOTOS_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("FETCH_PHOTOS_KEY_ALIAS") ?: "fetch-photos"
                 keyPassword = System.getenv("FETCH_PHOTOS_KEY_PASSWORD") ?: System.getenv("FETCH_PHOTOS_KEYSTORE_PASSWORD")

@@ -24,3 +24,16 @@ cargo run --bin fetch-photos-cli -- get 192.168.122.1 <handle> out.jpg
 ```
 
 協定參考：[zv-e10-creators-app-patcher](https://github.com/peiyuanix/zv-e10-creators-app-patcher)（ZV-E10 韌體 2.03 的實測指令紀錄）。
+
+## 版本
+
+版本號走 SemVer，唯一來源是 `rust/fetch-photos/Cargo.toml` 的 `version`。Android 的 versionName 用同一個字串，versionCode 由它推算（major × 1,000,000 + minor × 1,000 + patch）。推上 main 時，如果 `v<版本>` 這個 Release 還不存在，CI 會發布 `fetch-photos-v<版本>.apk`；版本沒變就只編譯不發布。每版的變更寫在 `CHANGELOG.md`。
+
+## 簽章
+
+Android 只讓同一把金鑰簽的新版覆蓋舊版，所以 CI 需要固定的簽章金鑰。repo 是公開的，金鑰不放進 repo，改用 Actions secret，二選一：
+
+- `FETCH_PHOTOS_SIGNING_SEED`：剛好 32 個隨機位元組的 base64（44 個字元），可用 `openssl rand -base64 32` 產生。CI 每次用 `rust/signing-key` 從它算出同一把 EC P-256 金鑰和同一張憑證，不需要另外保存 keystore。長度不對會讓編譯失敗。種子要保密，弄丟或改掉就得重新安裝一次。
+- `FETCH_PHOTOS_KEYSTORE_B64`＋`FETCH_PHOTOS_KEYSTORE_PASSWORD`：自己用 keytool 產生的 keystore（base64）和密碼，別名 `fetch-photos`。
+
+兩個都沒有時，CI 用一次性的金鑰，這種 APK 無法覆蓋安裝。
