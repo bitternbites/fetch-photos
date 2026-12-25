@@ -276,7 +276,7 @@ impl PrintExecutor {
         });
         let jpeg = match fs::read(&file.path)
             .map_err(|e| e.to_string())
-            .and_then(|b| print_image::prepare(&b, paper).map_err(|e| e.to_string()))
+            .and_then(|b| print_image::prepare(&b, paper, file.layout).map_err(|e| e.to_string()))
         {
             Ok(j) => j,
             Err(error) => {

@@ -6,7 +6,7 @@ use crate::runtime::{Config, Engine};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
-use log::error;
+use log::{error, warn};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 fn engine<'a>(h: jlong) -> Option<&'a Engine> {
@@ -147,6 +147,44 @@ pub extern "system" fn Java_app_fetchphotos_Native_parseCameraQr<'l>(
     let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
     match guard(None, || crate::qr::parse_camera_qr(&t)) {
         Some(q) => jstr(&mut env, &q.to_json()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Returns the JPEG that would print for this photo on paper "card" or
+/// "square" with a layout such as `{"mode":"fill","focusX":0.5}`, or null when
+/// the photo cannot be read.
+#[no_mangle]
+pub extern "system" fn Java_app_fetchphotos_Native_printPreview<'l>(
+    mut env: JNIEnv<'l>,
+    _c: JClass<'l>,
+    path: JString<'l>,
+    paper: JString<'l>,
+    layout: JString<'l>,
+) -> jbyteArray {
+    let path: String = env.get_string(&path).map(|s| s.into()).unwrap_or_default();
+    let paper: String = env.get_string(&paper).map(|s| s.into()).unwrap_or_default();
+    let layout: String = env
+        .get_string(&layout)
+        .map(|s| s.into())
+        .unwrap_or_default();
+    let out = guard(None, || {
+        let paper: crate::print_image::Paper =
+            serde_json::from_value(serde_json::Value::String(paper.clone()))
+                .inspect_err(|e| warn!("Failed to read paper {paper} due to {e}, rejected"))
+                .ok()?;
+        let layout: crate::print_image::Layout = serde_json::from_str(&layout)
+            .inspect_err(|e| warn!("Failed to read layout {layout} due to {e}, ignored"))
+            .unwrap_or_default();
+        crate::print_image::preview::render_file(&path, paper, layout)
+            .inspect_err(|e| warn!("Failed to preview {path} due to {e}, rejected"))
+            .ok()
+    });
+    match out {
+        Some(b) => env
+            .byte_array_from_slice(&b)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
         None => std::ptr::null_mut(),
     }
 }

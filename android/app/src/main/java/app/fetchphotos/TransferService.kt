@@ -48,6 +48,20 @@ data class Item(
     val deleteRefused: Boolean = false,
 )
 
+/** One photo to print, with how it goes on the paper, as set in the preview. */
+data class PrintJob(
+    val path: String,
+    val name: String,
+    /** True: fill the paper and crop; false: the whole photo on white. */
+    val fill: Boolean = false,
+    val focusX: Float = 0.5f,
+    val focusY: Float = 0.5f,
+) {
+    fun layoutJson(): JSONObject =
+        if (fill) JSONObject().put("mode", "fill").put("focusX", focusX.toDouble()).put("focusY", focusY.toDouble())
+        else JSONObject().put("mode", "fit")
+}
+
 data class ViewState(
     val status: String = "尚未連線",
     val progress: String = "",
@@ -254,12 +268,12 @@ class TransferService : Service(), CameraNetwork.Listener {
      * Prints these photos (copies in this app's storage) on the SELPHY: leaves the
      * camera's Wi-Fi, joins the printer's, and lets the engine print them one by one.
      */
-    fun print(files: List<Pair<String, String>>, paper: String, ssid: String, password: String) {
+    fun print(files: List<PrintJob>, paper: String, ssid: String, password: String) {
         if (files.isEmpty()) return
         goForeground()
         dispatch(msg("print") {
             put("paper", paper)
-            put("files", JSONArray(files.map { (path, name) -> JSONObject().put("path", path).put("name", name) }))
+            put("files", JSONArray(files.map { JSONObject().put("path", it.path).put("name", it.name).put("layout", it.layoutJson()) }))
         })
         if (view.busy) return // the engine refuses while downloading
         lastSsid = null

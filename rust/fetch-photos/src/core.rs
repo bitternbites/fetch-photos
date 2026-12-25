@@ -5,7 +5,7 @@
 //! Listing reads only the object handles. Details and thumbnails load in small
 //! batches around what the user sees, which the app reports as `Visible`.
 
-use crate::print_image::Paper;
+use crate::print_image::{Layout, Paper};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -161,12 +161,15 @@ impl Default for GroupSettings {
     }
 }
 
-/// A photo to print, which the app copied into its own storage.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A photo to print, which the app copied into its own storage. `layout` is
+/// the whole photo on white or filled and cropped, as set in the preview.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintFile {
     pub path: String,
     pub name: String,
+    #[serde(default)]
+    pub layout: Layout,
 }
 
 /// Where a print job is, as the print executor reports it.
@@ -1985,6 +1988,7 @@ mod tests {
         PrintFile {
             path: format!("/tmp/{name}"),
             name: name.into(),
+            layout: Layout::Fit,
         }
     }
 

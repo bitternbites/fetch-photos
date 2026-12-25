@@ -2,7 +2,7 @@
 //! one.
 
 use deku::{DekuContainerRead, DekuContainerWrite};
-use fetch_photos::print_image::{jpeg_size, prepare, Paper};
+use fetch_photos::print_image::{jpeg_size, prepare, Layout, Paper};
 use fetch_photos::selphy::{
     cmd, print_jpeg, request, Header, ImageSlice, JobControl, PrintError, PrinterOptions, Stage,
     StartJobReply, HEADER_LEN, IMAGE_SLICE_LEN, PAPER_PICK_WAIT,
@@ -195,7 +195,7 @@ fn printer(
 
 #[test]
 fn photo_printed_on_card_paper() {
-    let jpeg = prepare(&photo(), Paper::Card).unwrap();
+    let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
     assert_eq!(jpeg_size(&jpeg), Some((644, 826)));
     let (opts, server) = printer(true, None);
     let mut stages = Vec::new();
@@ -221,7 +221,7 @@ fn photo_printed_on_card_paper() {
 
 #[test]
 fn print_failed_with_printer_error() {
-    let jpeg = prepare(&photo(), Paper::Square).unwrap();
+    let jpeg = prepare(&photo(), Paper::Square, Layout::Fit).unwrap();
     let (opts, server) = printer(false, Some(0x00FF_0001));
     let err = print_jpeg(
         &opts,
@@ -246,7 +246,7 @@ fn print_retryable_when_no_printer_answers() {
         timeout: Duration::from_millis(200),
         ..PrinterOptions::default()
     };
-    let jpeg = prepare(&photo(), Paper::Card).unwrap();
+    let jpeg = prepare(&photo(), Paper::Card, Layout::Fit).unwrap();
     let err = print_jpeg(
         &opts,
         &jpeg,
@@ -276,6 +276,7 @@ fn queued_photo_printed_by_engine() {
         files: vec![PrintFile {
             path: path.to_string_lossy().into_owned(),
             name: "a.jpg".into(),
+            layout: Layout::Fit,
         }],
         paper: Paper::Card,
     });

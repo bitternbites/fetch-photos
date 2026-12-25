@@ -13,5 +13,5 @@ First minimum viable version.
 - Marks photos that already have a Lightcraft export.
 - Long-press and drag to select many photos or groups.
 - Deletes from the camera when the camera allows it. Tested: the ZV-E10 in smartphone mode does not, so the button stays off.
-- Prints on a Canon SELPHY QX20 over its own Wi-Fi, center-cropped to fill the paper. Square paper tested on a real QX20.
+- Prints on a Canon SELPHY QX20 over its own Wi-Fi, with a preview at the paper's real proportions: the whole 3:2 photo on white by default, or fill and crop with a draggable crop. Square paper tested on a real QX20.
 - Every build is signed with the same key, so updates install over each other.
