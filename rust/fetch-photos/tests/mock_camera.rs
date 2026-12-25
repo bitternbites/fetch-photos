@@ -381,3 +381,78 @@ fn download_resumed_by_engine_after_disconnect() {
     drop(engine);
     server.join().unwrap();
 }
+
+#[test]
+fn preview_read_into_one_file_and_hidden_list_saved() {
+    use fetch_photos::core::UiMsg;
+    use fetch_photos::runtime::{Config, Engine};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let content = file_bytes(4 * 1024 * 1024 + 11);
+    let c2 = content.clone();
+    let server = thread::spawn(move || {
+        let calls = AtomicUsize::new(1);
+        serve_session(&listener, &c2, &calls, None);
+    });
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("preview")).unwrap();
+    std::fs::write(dir.path().join("preview").join("old.jpg"), b"old").unwrap();
+    let mut cfg = Config::new(dir.path());
+    cfg.port = port;
+    cfg.timer_scale = 0.02;
+    let engine = Engine::start(cfg);
+    engine.dispatch(UiMsg::Network {
+        ready: true,
+        hosts: vec!["127.0.0.1".into()],
+    });
+    engine.dispatch(UiMsg::Connect { hosts: vec![] });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine.with_model(|m| m.entries.len()) < 2 {
+        assert!(Instant::now() < deadline, "listing timed out");
+        thread::sleep(Duration::from_millis(20));
+    }
+    engine
+        .dispatch_json(r#"{"type":"preview","handle":33}"#)
+        .unwrap();
+    let path = loop {
+        let p = engine.with_model(|m| m.preview.clone().filter(|p| p.ready));
+        if let Some(p) = p {
+            break p.path;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "preview timed out: {}",
+            engine.view_json(0)
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(std::fs::read(&path).unwrap() == content);
+    let previews: Vec<_> = std::fs::read_dir(dir.path().join("preview"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(previews.len(), 1, "only the shown photo is kept");
+    assert!(engine.with_model(|m| m.finished.is_empty() && m.saved.is_empty()));
+
+    engine
+        .dispatch_json(r#"{"type":"hide","handles":[33],"hidden":true}"#)
+        .unwrap();
+    let start = Instant::now();
+    while !std::fs::read_to_string(dir.path().join("hidden.txt"))
+        .unwrap_or_default()
+        .contains("DSC00033.JPG")
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "hidden list not saved"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    engine.dispatch(UiMsg::Disconnect);
+    drop(engine);
+    server.join().unwrap();
+}

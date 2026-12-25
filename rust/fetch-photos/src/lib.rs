@@ -12,6 +12,7 @@ pub mod runtime;
 pub mod selphy;
 pub mod similar;
 pub mod ssdp;
+pub mod text;
 
 #[cfg(target_os = "android")]
 mod android;

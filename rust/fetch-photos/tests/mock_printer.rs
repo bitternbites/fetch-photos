@@ -289,8 +289,8 @@ fn queued_photo_printed_by_engine() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
-        engine.with_model(|m| (m.print.ok, m.print.status.clone())),
-        (1, "列印完成：1 張".to_string())
+        engine.with_model(|m| (m.print.ok, m.print.status.to_string())),
+        (1, "print_done(1)".to_string())
     );
     assert_eq!(jpeg_size(&server.join().unwrap().jpeg), Some((644, 826)));
     assert!(!path.exists(), "the copy is removed after printing");

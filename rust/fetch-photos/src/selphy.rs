@@ -8,6 +8,8 @@
 //! are little-endian.
 
 use crate::print_image::{jpeg_size, Paper};
+use crate::text;
+use crate::text::Text;
 use deku::prelude::*;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -152,28 +154,44 @@ pub struct ImageSlice {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrintError {
-    #[error("和印表機的連線中斷（{0}）")]
+    #[error("printer link lost ({0})")]
     Io(io::Error),
     /// Nothing answered, so the phone is not on the printer's Wi-Fi or the
     /// printer sleeps.
-    #[error("找不到印表機：請確認 QX20 開著，手機連在它的 Wi-Fi 上")]
+    #[error("no printer answered")]
     NoPrinter,
     /// A real printer error has the upper 16 bits set, and the printer then
     /// needs a power cycle.
-    #[error("印表機錯誤 0x{0:X}，請關機再開機")]
+    #[error("printer error 0x{0:X}")]
     Printer(u32),
     /// The printer stayed busy, usually because the last sheet was never taken
     /// out.
-    #[error("印表機一直忙碌（0x{0:X}），請拿走印好的相紙")]
+    #[error("printer stayed busy (0x{0:X})")]
     Busy(u32),
-    #[error("影像 {width}×{height} 超出印表機可印的範圍")]
+    #[error("image {width}x{height} is outside the printable area")]
     Bounds { width: u32, height: u32 },
-    #[error("印表機回應看不懂：{0}")]
+    #[error("unexpected printer answer: {0}")]
     Protocol(String),
-    #[error("列印逾時")]
+    #[error("print timed out")]
     Timeout,
-    #[error("已取消列印")]
+    #[error("print cancelled")]
     Cancelled,
+}
+
+impl PrintError {
+    /// Says what went wrong in words the app shows.
+    pub fn text(&self) -> Text {
+        match self {
+            PrintError::Io(e) => text!("printer_link_lost", e.to_string()),
+            PrintError::NoPrinter => text!("printer_not_found"),
+            PrintError::Printer(code) => text!("printer_error", format!("0x{code:X}")),
+            PrintError::Busy(code) => text!("printer_busy", format!("0x{code:X}")),
+            PrintError::Bounds { width, height } => text!("printer_bounds", *width, *height),
+            PrintError::Protocol(s) => text!("printer_protocol", s),
+            PrintError::Timeout => text!("printer_timeout"),
+            PrintError::Cancelled => text!("print_cancelled"),
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, PrintError>;
