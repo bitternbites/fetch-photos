@@ -14,7 +14,7 @@ import java.net.Inet4Address
  * then binds this process to it so every socket (including the Rust ones) goes to the camera
  * even though the network has no internet. Mobile data stays available to other apps.
  */
-class CameraNetwork(context: Context) {
+class CameraNetwork(context: Context, private val deviceName: String = "相機") {
     interface Listener {
         fun onNetworkReady(network: Network)
         fun onNetworkFailed(reason: String)
@@ -48,7 +48,7 @@ class CameraNetwork(context: Context) {
             }
 
             override fun onUnavailable() {
-                listener.onNetworkFailed("找不到相機的 Wi-Fi，或連線請求被拒絕")
+                listener.onNetworkFailed("找不到${deviceName}的 Wi-Fi，或連線請求被拒絕")
             }
 
             override fun onLost(n: Network) {

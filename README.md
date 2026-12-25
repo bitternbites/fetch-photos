@@ -1,6 +1,6 @@
 # fetch-photos
 
-A Rust + Kotlin Android app that pulls photos from a Sony ZV-E10 over Wi-Fi, replacing Imaging Edge Mobile with resumable downloads, burst grouping, and Lightcraft edit tracking.
+A Rust + Kotlin Android app that pulls photos from a Sony ZV-E10 over Wi-Fi and prints them on a Canon SELPHY QX20, replacing Imaging Edge Mobile with resumable downloads, burst grouping, and Lightcraft edit tracking.
 
 ## Install
 
@@ -51,7 +51,22 @@ Similarity is a 64-bit dHash of the camera's thumbnail, compared by Hamming dist
 
 With photo access granted, the app reads gallery images saved by [Lightcraft](https://f-droid.org/packages/io.github.artcraftandroid.lightcraft/) and matches them to camera files by EXIF capture time and camera model, falling back to the file name stem. Exports made with metadata turned off, or edits never exported, cannot be matched.
 
-### 5. Logs
+### 5. Print on a SELPHY QX20
+
+**列印** (print) prints photos straight to a Canon SELPHY QX20 over its own Wi-Fi, without SELPHY Photo Layout.
+
+1. Turn the printer on. It opens its own network, `QX20-xxxx`; the password is on the label inside the ink cassette door.
+2. Tap **列印**, enter that SSID and password once, pick the paper, then **選照片列印** (pick photos to print). The system photo picker shows downloaded photos and Lightcraft exports alike.
+3. The app ends the camera session, joins the printer's Wi-Fi, and prints the photos one by one. Take each sheet out when it is done: the next print waits for it.
+
+| Paper | Printer code | Prepared JPEG |
+| --- | --- | --- |
+| 卡片 (card, 54 × 85 mm sticker) | 18 | 644 × 826, portrait; landscape photos are turned |
+| 方形 (square, 72 × 85 mm sticker) | 17 | 848 × 826 |
+
+Photos are turned upright from EXIF, center-cropped to fill the paper, and printed borderless and glossy. Square paper has printed on a real QX20; card paper has only been tested against the fake printer so far. An ARW prints from its largest embedded JPEG preview. A printer that does not answer is retried twice; a printer error stops the batch, since the printer then needs a power cycle. Printing is refused while a download is running.
+
+### 6. Logs
 
 **記錄** (log) shows the app's recent log, each line starting with its level (`ERROR`, `WARN`, `INFO` or `DEBUG`); **複製記錄** (copy log) copies it to the clipboard. The first line names the app version.
 
@@ -124,18 +139,22 @@ Without either, CI signs with a throwaway key and the APK will not install over 
   - Session: `GetDeviceInfo` → `SDIO_OpenSession` → `SDIO_Connect` 1, 2 → `SDIO_GetExtDeviceInfo` → `SDIO_Connect` 3 → `SDIO_SetContentsTransferMode` → `GetStorageIDs`.
   - Reads: `SDIO_GetPartialLargeObject` in 3 MB chunks, falling back to `GetPartialObject`, then `GetObject`.
   - Packets and datasets are declared with [deku](https://crates.io/crates/deku).
+- **Printing**: `selphy.rs` speaks CPNP to the QX20 (UDP 8609 for discovery, status and opening a job, then TCP while the printer requests the image in slices); `print_image.rs` prepares the JPEG. Prints run on their own thread, so a minute-long print never blocks the camera thread.
 
 ## Acknowledgements
 
-Protocol facts (operation codes, field offsets, message order) come from this project. The Rust code is new.
+Protocol facts (operation codes, field offsets, message order) come from these projects. The Rust code is new; the print job flow follows selphy-qx20's public-domain client, and no code was taken from the GPL project.
 
 - [zv-e10-creators-app-patcher](https://github.com/peiyuanix/zv-e10-creators-app-patcher) (MIT): ZV-E10 firmware 2.03 traces of Sony's PTP/IP smartphone transfer.
+- [selphy-qx20](https://github.com/Crocmagnon/selphy-qx20) (Unlicense): CPNP notes and the QX20-specific job layout.
+- [selphy_go](https://github.com/tbleher/selphy_go) by Wilmer van der Gaast (GPL): the original CPNP protocol research, used here only through the notes above.
+- [SELPHY FTP Print Server](https://github.com/hgjazhgj/SELPHY_FTP_Print_Server): print sizes and behaviour notes for the QX20.
 
 ## Disclaimer
 
-fetch-photos is an independent project. It is not affiliated with, endorsed by, or supported by Sony Group Corporation. Sony, ZV-E10, Imaging Edge and other product names are trademarks of their respective owners and are used only to describe compatibility.
+fetch-photos is an independent project. It is not affiliated with, endorsed by, or supported by Sony Group Corporation or Canon Inc. Sony, ZV-E10, Imaging Edge, Canon, SELPHY and other product names are trademarks of their respective owners and are used only to describe compatibility.
 
-The camera protocol is undocumented and was learned from public research. A firmware update can break it at any time. Use the app at your own risk: no warranty is given for lost or damaged photos or harm to your devices.
+The camera and printer protocols are undocumented and were learned from public research. A firmware update can break them at any time. Use the app at your own risk: no warranty is given for lost or damaged photos, wasted paper or ink, or harm to your devices.
 
 ## Roadmap
 

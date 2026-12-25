@@ -13,6 +13,12 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import java.util.concurrent.Executors
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -94,6 +100,8 @@ data class Snapshot(
     val busy: Boolean = false,
     val items: List<Item> = emptyList(),
     val version: Int = 0,
+    val printStatus: String = "",
+    val printBusy: Boolean = false,
 )
 
 class MainActivity : ComponentActivity(), TransferService.Listener {
@@ -104,6 +112,17 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private var selected by mutableStateOf(setOf<Int>())
     private var showLog by mutableStateOf(false)
     private var showGrouping by mutableStateOf(false)
+    private var showPrint by mutableStateOf(false)
+    private var printerSsid by mutableStateOf("")
+    private var printerPassword by mutableStateOf("")
+    private var paper by mutableStateOf("card")
+    private val copier = Executors.newSingleThreadExecutor()
+
+    // The system photo picker: no storage permission needed, and it shows Lightcraft
+    // exports as well as downloaded photos.
+    private val pickPhotos = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
+        if (uris.isNotEmpty()) printPicked(uris)
+    }
     // Groups the user opened, by the handle of their first photo.
     private val expanded = mutableStateMapOf<Int, Boolean>()
     private var ssidInput by mutableStateOf("")
@@ -127,6 +146,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         prefs = Prefs(this)
         ssidInput = prefs.ssid
         passInput = prefs.password
+        printerSsid = prefs.printerSsid
+        printerPassword = prefs.printerPassword
+        paper = prefs.paper
         setContent { ZvTheme { Screen() } }
         requestNeededPermissions()
         bindService(Intent(this, TransferService::class.java), connection, Context.BIND_AUTO_CREATE)
@@ -158,6 +180,8 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             busy = v.busy,
             items = v.items,
             version = snapshot.version + 1,
+            printStatus = v.printStatus,
+            printBusy = v.printBusy,
         )
         // Drop selections of files that are now saved or already queued.
         val done = v.items.filter { it.saved || it.queued || !it.loaded }.map { it.handle }.toSet()
@@ -246,6 +270,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 TopAppBar(
                     title = { Text("Fetch Photos") },
                     actions = {
+                        TextButton(onClick = { showPrint = true }) { Text("列印") }
                         TextButton(onClick = { showGrouping = true }) { Text("分組") }
                         TextButton(onClick = { showLog = true }) { Text("記錄") }
                         TextButton(onClick = { openBatterySettings() }) { Text("電池") }
@@ -281,6 +306,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             }
         }
         if (showGrouping) GroupingDialog()
+        if (showPrint) PrintDialog()
         if (showLog) {
             val text = remember(showLog) { service?.logText().orEmpty().ifEmpty { "（沒有記錄）" } }
             AlertDialog(
@@ -321,6 +347,15 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 if (snap.connected) {
                     TextButton(onClick = { service?.disconnect() }, contentPadding = PaddingValues(0.dp)) {
                         Text("中斷連線")
+                    }
+                }
+                if (snap.printStatus.isNotEmpty()) {
+                    Text("列印：${snap.printStatus}", style = MaterialTheme.typography.bodyMedium)
+                }
+                if (snap.printBusy) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    TextButton(onClick = { service?.cancelPrint() }, contentPadding = PaddingValues(0.dp)) {
+                        Text("取消列印")
                     }
                 }
             }
@@ -465,6 +500,87 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 }
             }
         }
+    }
+
+    /** Copies the picked photos into this app's storage, then starts printing them. */
+    private fun printPicked(uris: List<Uri>) {
+        val ssid = printerSsid.trim()
+        val pass = printerPassword
+        val paperNow = paper
+        copier.execute {
+            val dir = File(cacheDir, "print").apply { mkdirs() }
+            val files = uris.mapIndexedNotNull { i, uri ->
+                runCatching {
+                    val name = displayName(uri) ?: "photo-$i.jpg"
+                    val out = File(dir, "${System.currentTimeMillis()}-$i-${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+                    contentResolver.openInputStream(uri)!!.use { input -> out.outputStream().use { input.copyTo(it) } }
+                    out.absolutePath to name
+                }.getOrNull()
+            }
+            runOnUiThread {
+                startForegroundService(Intent(this, TransferService::class.java))
+                service?.print(files, paperNow, ssid, pass)
+            }
+        }
+    }
+
+    private fun displayName(uri: Uri): String? =
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+
+    @Composable
+    private fun PrintDialog() {
+        AlertDialog(
+            onDismissRequest = { showPrint = false },
+            confirmButton = {
+                TextButton(
+                    enabled = printerSsid.isNotBlank() && !snapshot.busy,
+                    onClick = {
+                        prefs.printerSsid = printerSsid.trim()
+                        prefs.printerPassword = printerPassword
+                        prefs.paper = paper
+                        showPrint = false
+                        pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                ) { Text("選照片列印") }
+            },
+            dismissButton = { TextButton(onClick = { showPrint = false }) { Text("取消") } },
+            title = { Text("用 SELPHY QX20 列印") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "印表機開機後會開自己的 Wi-Fi（QX20-xxxx），密碼在墨盒蓋內側的標籤上。列印時手機會離開相機的 Wi-Fi。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = printerSsid,
+                        onValueChange = { printerSsid = it },
+                        label = { Text("印表機 Wi-Fi 名稱") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = printerPassword,
+                        onValueChange = { printerPassword = it },
+                        label = { Text("密碼") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("相紙")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((value, label) in listOf("card" to "卡片 54×85", "square" to "方形 72×85")) {
+                            FilterChip(selected = paper == value, onClick = { paper = value }, label = { Text(label) })
+                        }
+                    }
+                    if (snapshot.busy) {
+                        Text("照片還在下載，下載完再列印。", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+        )
     }
 
     @Composable

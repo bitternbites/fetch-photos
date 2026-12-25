@@ -1,14 +1,18 @@
 //! Runs the MVU loop. One thread applies `core::update` to each message, a
-//! camera thread runs the commands, and timers post messages later. The app reaches it only through `dispatch` and `view_json`.
+//! camera thread and a print thread run the commands, and timers post
+//! messages later. The app reaches it only through `dispatch` and `view_json`.
 
 use crate::camera::{Camera, Options};
 use crate::core::{self, Cmd, Entry, Model, Msg, UiMsg};
+use crate::print_image;
 use crate::ptpip::{Error, PTPIP_PORT};
+use crate::selphy::{self, PrinterOptions};
 use log::{debug, error, info, warn};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -35,6 +39,7 @@ pub struct Config {
     pub port: u16,
     pub timeout: Duration,
     pub timer_scale: f64,
+    pub printer: PrinterOptions,
 }
 
 impl Config {
@@ -46,6 +51,7 @@ impl Config {
             port: PTPIP_PORT,
             timeout: CONNECT_TIMEOUT,
             timer_scale: 1.0,
+            printer: PrinterOptions::default(),
         }
     }
 }
@@ -87,12 +93,29 @@ impl Engine {
             .spawn(move || exec.run(crx))
             .ok();
 
+        let (ptx, prx) = channel::<Cmd>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let printer = PrintExecutor {
+            options: config.printer.clone(),
+            tx: tx.clone(),
+            cancel: cancel.clone(),
+        };
+        let print_thread = std::thread::Builder::new()
+            .name("fetch-photos-print".into())
+            .spawn(move || printer.run(prx))
+            .ok();
+
         let update = UpdateLoop {
             ctx,
             tx: tx.clone(),
             model: model.clone(),
             config,
             exec_thread,
+            printing: Printing {
+                tx: ptx,
+                cancel,
+                thread: print_thread,
+            },
         };
         let loop_thread = std::thread::Builder::new()
             .name("fetch-photos-update".into())
@@ -146,27 +169,36 @@ impl Drop for Engine {
     }
 }
 
-/// The update thread. It sends camera commands to `ctx` and stops the camera
-/// thread when it ends.
+/// The update thread. It sends camera commands to `ctx` and print commands to
+/// `printing`, and stops both threads when it ends.
 struct UpdateLoop {
     ctx: Sender<Cmd>,
     tx: Sender<Event>,
     model: Arc<Mutex<Model>>,
     config: Config,
     exec_thread: Option<JoinHandle<()>>,
+    printing: Printing,
 }
 
 impl UpdateLoop {
     fn run(self, rx: Receiver<Event>) {
         while let Ok(Event::Msg(msg)) = rx.recv() {
-            let (cmds, status) = {
+            let (cmds, status, print_status) = {
                 let mut m = guard(&self.model);
                 let before = m.status.clone();
+                let print_before = m.print.status.clone();
                 let cmds = core::update(&mut m, msg);
-                (cmds, (m.status != before).then(|| m.status.clone()))
+                (
+                    cmds,
+                    (m.status != before).then(|| m.status.clone()),
+                    (m.print.status != print_before).then(|| m.print.status.clone()),
+                )
             };
             if let Some(s) = status {
                 info!("Status changed to {s}");
+            }
+            if let Some(s) = print_status {
+                info!("Print status changed to {s}");
             }
             for c in cmds {
                 match c {
@@ -184,16 +216,111 @@ impl UpdateLoop {
                         let saved = guard(&self.model).saved.clone();
                         save_saved(&self.config.data_home, &saved);
                     }
+                    Cmd::CancelPrint => self.printing.cancel.store(true, Ordering::Relaxed),
+                    c @ Cmd::Print { .. } => {
+                        self.printing.cancel.store(false, Ordering::Relaxed);
+                        let _ = self.printing.tx.send(c);
+                    }
                     other => {
                         let _ = self.ctx.send(other);
                     }
                 }
             }
         }
+        self.printing.cancel.store(true, Ordering::Relaxed);
+        drop(self.printing.tx);
+        if let Some(t) = self.printing.thread {
+            let _ = t.join();
+        }
         let _ = self.ctx.send(Cmd::Close);
         drop(self.ctx);
         if let Some(t) = self.exec_thread {
             let _ = t.join();
+        }
+    }
+}
+
+/// The print thread as the update loop sees it.
+struct Printing {
+    tx: Sender<Cmd>,
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Prepares and prints photos on the SELPHY one at a time. It has its own
+/// thread so that a minute-long print never holds up the camera.
+struct PrintExecutor {
+    options: PrinterOptions,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl PrintExecutor {
+    fn send(&self, m: Msg) {
+        let _ = self.tx.send(Event::Msg(m));
+    }
+
+    fn run(self, rx: Receiver<Cmd>) {
+        while let Ok(cmd) = rx.recv() {
+            if let Cmd::Print { op, file, paper } = cmd {
+                self.print(op, &file, paper);
+            }
+        }
+    }
+
+    fn print(&self, op: u64, file: &core::PrintFile, paper: print_image::Paper) {
+        use core::PrintStage;
+        self.send(Msg::PrintStage {
+            op,
+            stage: PrintStage::Preparing,
+        });
+        let jpeg = match fs::read(&file.path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| print_image::prepare(&b, paper).map_err(|e| e.to_string()))
+        {
+            Ok(j) => j,
+            Err(error) => {
+                error!(
+                    "Failed to prepare {} for printing due to {error}",
+                    file.name
+                );
+                return self.send(Msg::PrintFailed {
+                    op,
+                    error,
+                    retry: false,
+                });
+            }
+        };
+        let mut progress = |s: selphy::Stage| {
+            let stage = match s {
+                selphy::Stage::Connecting => PrintStage::Connecting,
+                selphy::Stage::RemoveSheet => PrintStage::RemoveSheet,
+                selphy::Stage::Sending(p) => PrintStage::Sending(p),
+                selphy::Stage::Printing => PrintStage::Printing,
+            };
+            self.send(Msg::PrintStage { op, stage });
+        };
+        match selphy::print_jpeg(&self.options, &jpeg, paper, &self.cancel, &mut progress) {
+            Ok(model) => {
+                info!("Printed {} on {model}", file.name);
+                remove_print_copy(&file.path);
+                self.send(Msg::Printed { op });
+            }
+            Err(e) => {
+                let retry = e.retryable();
+                match &e {
+                    selphy::PrintError::Cancelled => {
+                        info!("Print of {} cancelled", file.name);
+                        remove_print_copy(&file.path);
+                    }
+                    // The core retries a retryable failure a few times and then
+                    // reports it to the user.
+                    _ if retry => warn!("Failed to print {} due to {e}, retrying", file.name),
+                    _ => error!("Failed to print {} due to {e}", file.name),
+                }
+                let error = e.to_string();
+                self.send(Msg::PrintFailed { op, error, retry });
+            }
         }
     }
 }
@@ -226,7 +353,7 @@ impl Executor {
                 Cmd::Info { op, handles } => self.info(op, handles),
                 Cmd::Thumb { op, handle } => self.thumb(op, handle),
                 Cmd::Read { op, entry } => self.read(op, &entry),
-                Cmd::After { .. } | Cmd::PersistSaved => {}
+                Cmd::After { .. } | Cmd::PersistSaved | Cmd::Print { .. } | Cmd::CancelPrint => {}
             }
         }
         self.close();
@@ -522,6 +649,12 @@ fn try_save_saved(data_home: &Path, saved: &BTreeSet<String>) -> io::Result<()> 
     f.sync_all()?;
     fs::rename(&temp, data_home.join(SAVED_FILE))?;
     File::open(data_home)?.sync_all()
+}
+
+fn remove_print_copy(path: &str) {
+    if let Err(error) = fs::remove_file(path) {
+        error!("Failed to remove the print copy {path} due to {error}");
+    }
 }
 
 pub fn partial_path(data_home: impl AsRef<Path>, e: &Entry) -> PathBuf {

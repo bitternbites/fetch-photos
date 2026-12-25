@@ -2,7 +2,7 @@
 name = "fetch-photos"
 version = "0.1.0"
 edition = "2021"
-description = "Pulls photos from a Sony ZV-E10 over Wi-Fi"
+description = "Pulls photos from a Sony ZV-E10 over Wi-Fi and prints them on a Canon SELPHY QX20"
 license = "MIT OR Apache-2.0"
 
 [lib]
