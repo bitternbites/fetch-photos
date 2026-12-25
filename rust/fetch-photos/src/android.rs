@@ -88,3 +88,13 @@ pub extern "system" fn Java_app_fetchphotos_Native_engineLog<'l>(mut env: JNIEnv
     let s = guard(Vec::new(), || e.take_log()).join("\n");
     jstr(&mut env, &s)
 }
+
+/// Parses a camera QR code; returns JSON {ssid, password, model, mac}, or null if it is not one.
+#[no_mangle]
+pub extern "system" fn Java_app_fetchphotos_Native_parseCameraQr<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, text: JString<'l>) -> jstring {
+    let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
+    match guard(None, || crate::qr::parse_camera_qr(&t)) {
+        Some(q) => jstr(&mut env, &q.to_json()),
+        None => std::ptr::null_mut(),
+    }
+}

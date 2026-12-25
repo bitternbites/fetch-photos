@@ -31,11 +31,15 @@ import java.util.concurrent.Executors
 
 data class Item(
     val handle: Int,
+    /** False until the camera has sent this file's details (loaded page by page). */
+    val loaded: Boolean,
     val filename: String,
     val size: Long,
     val sizeKnown: Boolean,
     val captureDate: String,
     val saved: Boolean,
+    /** A Lightcraft export of this photo is in the gallery. */
+    val edited: Boolean,
     val queued: Boolean,
     val thumb: Boolean,
 )
@@ -46,6 +50,7 @@ data class ViewState(
     val connected: Boolean = false,
     val wantOnline: Boolean = false,
     val busy: Boolean = false,
+    val total: Int = 0,
     val items: List<Item> = emptyList(),
     val version: Long = 0,
 )
@@ -79,6 +84,7 @@ class TransferService : Service(), CameraNetwork.Listener {
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val scanner = Executors.newSingleThreadExecutor()
     private val bitmaps = LruCache<Int, Bitmap>(800)
     private val saving = HashSet<String>()
     private val logLines = ArrayDeque<String>()
@@ -108,6 +114,29 @@ class TransferService : Service(), CameraNetwork.Listener {
             .createNotificationChannel(NotificationChannel(CHANNEL, "傳輸", NotificationManager.IMPORTANCE_LOW))
         engine = Native.engineStart(filesDir.absolutePath, prefs.guid, "Fetch Photos ${Build.MODEL}")
         main.post(poller)
+        rescanEdits()
+    }
+
+    /** Reads which photos Lightcraft exported and tells the engine (needs photo access). */
+    fun rescanEdits() {
+        val permission = if (Build.VERSION.SDK_INT >= 33) {
+            android.Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            android.Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        scanner.execute {
+            val result = try {
+                EditedScanner.scan(this)
+            } catch (e: Exception) {
+                log("Lightcraft scan failed: $e")
+                return@execute
+            }
+            val top = result.owners.entries.sortedByDescending { it.value }.take(8)
+                .joinToString { "${it.key}=${it.value}" }
+            log("Lightcraft exports: ${result.photos.length()} (gallery owners: $top)")
+            main.post { dispatch(msg("edited") { put("photos", result.photos) }) }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -125,6 +154,7 @@ class TransferService : Service(), CameraNetwork.Listener {
         engine = 0
         if (e != 0L) Thread { Native.engineStop(e) }.start()
         io.shutdown()
+        scanner.shutdown()
         super.onDestroy()
     }
 
@@ -184,6 +214,15 @@ class TransferService : Service(), CameraNetwork.Listener {
 
     fun refresh() = dispatch(msg("refresh"))
 
+    private var lastVisible = -1 to -1
+
+    /** Tells the engine which positions are on screen, so it loads details for that page only. */
+    fun visible(from: Int, to: Int) {
+        if (lastVisible == (from to to)) return
+        lastVisible = from to to
+        dispatch(msg("visible") { put("from", from); put("to", to) })
+    }
+
     fun cancel() = dispatch(msg("cancel"))
 
     fun download(handles: Collection<Int>) {
@@ -239,6 +278,7 @@ class TransferService : Service(), CameraNetwork.Listener {
             connected = o.optBoolean("connected"),
             wantOnline = o.optBoolean("wantOnline"),
             busy = o.optBoolean("busy"),
+            total = o.optInt("total"),
             items = items,
             version = o.optLong("version"),
         )
@@ -258,11 +298,13 @@ class TransferService : Service(), CameraNetwork.Listener {
         val o = a.getJSONObject(i)
         Item(
             handle = o.getInt("handle"),
+            loaded = o.optBoolean("loaded", true),
             filename = o.optString("filename"),
             size = o.optLong("size"),
             sizeKnown = o.optBoolean("sizeKnown", true),
             captureDate = o.optString("captureDate"),
             saved = o.optBoolean("saved"),
+            edited = o.optBoolean("edited"),
             queued = o.optBoolean("queued"),
             thumb = o.optBoolean("thumb"),
         )

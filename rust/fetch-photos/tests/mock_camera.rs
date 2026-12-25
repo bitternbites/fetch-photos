@@ -5,70 +5,56 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use fetch_photos::ptpip::{kind, read_packet, utf16z, write_packet};
+use deku::DekuContainerWrite;
+use fetch_photos::ptp::{DeviceInfoDataset, ObjectInfoDataset, PtpString, U16Array, U32Array};
+use fetch_photos::ptpip::{
+    kind, read_packet, send, send_data, write_packet, InitCommandAck, InitCommandRequest, InitEventRequest, OperationRequest,
+    OperationResponse, StartData, Utf16z,
+};
 use fetch_photos::{Camera, Options, STORAGE_MEDIA_1};
 
-fn ptp_string(s: &str) -> Vec<u8> {
-    let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut v = vec![units.len() as u8];
-    for u in units {
-        v.extend_from_slice(&u.to_le_bytes());
-    }
-    v
-}
-
-fn u16a(v: &[u16]) -> Vec<u8> {
-    let mut b = (v.len() as u32).to_le_bytes().to_vec();
-    for x in v {
-        b.extend_from_slice(&x.to_le_bytes());
-    }
-    b
-}
-
 fn u32a(v: &[u32]) -> Vec<u8> {
-    let mut b = (v.len() as u32).to_le_bytes().to_vec();
-    for x in v {
-        b.extend_from_slice(&x.to_le_bytes());
-    }
-    b
+    U32Array::new(v).to_bytes().unwrap()
 }
 
 fn device_info() -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&100u16.to_le_bytes());
-    b.extend_from_slice(&0x11u32.to_le_bytes());
-    b.extend_from_slice(&100u16.to_le_bytes());
-    b.extend(ptp_string("Sony PTP Extensions"));
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend(u16a(&[0x1001, 0x1002, 0x1004, 0x1007, 0x1008, 0x100A, 0x9201, 0x9202, 0x9210, 0x9212, 0x9219]));
-    b.extend(u16a(&[]));
-    b.extend(u16a(&[]));
-    b.extend(u16a(&[]));
-    b.extend(u16a(&[0x3801]));
-    b.extend(ptp_string("Sony Corporation"));
-    b.extend(ptp_string("ZV-E10"));
-    b.extend(ptp_string("2.03"));
-    b.extend(ptp_string("0000"));
+    let mut b = DeviceInfoDataset {
+        standard_version: 100,
+        vendor_extension_id: 0x11,
+        vendor_extension_version: 100,
+        vendor_extension_desc: PtpString::new("Sony PTP Extensions"),
+        operations: U16Array::new(&[0x1001, 0x1002, 0x1004, 0x1007, 0x1008, 0x1009, 0x100A, 0x101B, 0x9201, 0x9202, 0x9210, 0x9212, 0x9219]),
+        image_formats: U16Array::new(&[0x3801]),
+        manufacturer: PtpString::new("Sony Corporation"),
+        model: PtpString::new("ZV-E10"),
+        ..Default::default()
+    }
+    .to_bytes()
+    .unwrap();
+    b.extend(PtpString::new("2.03").to_bytes().unwrap());
+    b.extend(PtpString::new("0000").to_bytes().unwrap());
     b
 }
 
 fn object_info(name: &str, size: u32) -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&STORAGE_MEDIA_1.to_le_bytes());
-    b.extend_from_slice(&0x3801u16.to_le_bytes());
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&size.to_le_bytes());
-    b.extend_from_slice(&0x3808u16.to_le_bytes());
-    b.extend_from_slice(&3u32.to_le_bytes());
-    for v in [160u32, 120, 6000, 4000, 24, 0] {
-        b.extend_from_slice(&v.to_le_bytes());
+    let mut b = ObjectInfoDataset {
+        storage_id: STORAGE_MEDIA_1,
+        format: 0x3801,
+        compressed_size: size,
+        thumb_format: 0x3808,
+        thumb_compressed_size: 3,
+        thumb_width: 160,
+        thumb_height: 120,
+        image_width: 6000,
+        image_height: 4000,
+        image_bit_depth: 24,
+        filename: PtpString::new(name),
+        ..Default::default()
     }
-    b.extend_from_slice(&0u16.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    b.extend(ptp_string(name));
-    b.extend(ptp_string("20261225T101500"));
-    b.extend(ptp_string(""));
+    .to_bytes()
+    .unwrap();
+    b.extend(PtpString::new("20261225T101500").to_bytes().unwrap());
+    b.extend(PtpString::new("").to_bytes().unwrap());
     b
 }
 
@@ -78,21 +64,13 @@ fn file_bytes(len: usize) -> Vec<u8> {
 
 fn send_response(s: &mut TcpStream, code: u16, tid: u32, data: Option<&[u8]>) {
     if let Some(d) = data {
-        let mut sd = tid.to_le_bytes().to_vec();
-        sd.extend_from_slice(&(d.len() as u64).to_le_bytes());
-        write_packet(s, kind::START_DATA, &sd).unwrap();
+        send(s, kind::START_DATA, &StartData { transaction_id: tid, total_length: d.len() as u64 }).unwrap();
         // Split into a DATA and an END_DATA packet to exercise reassembly.
         let mid = d.len() / 2;
-        let mut p1 = tid.to_le_bytes().to_vec();
-        p1.extend_from_slice(&d[..mid]);
-        write_packet(s, kind::DATA, &p1).unwrap();
-        let mut p2 = tid.to_le_bytes().to_vec();
-        p2.extend_from_slice(&d[mid..]);
-        write_packet(s, kind::END_DATA, &p2).unwrap();
+        send_data(s, kind::DATA, tid, &d[..mid]).unwrap();
+        send_data(s, kind::END_DATA, tid, &d[mid..]).unwrap();
     }
-    let mut r = code.to_le_bytes().to_vec();
-    r.extend_from_slice(&tid.to_le_bytes());
-    write_packet(s, kind::OPERATION_RESPONSE, &r).unwrap();
+    send(s, kind::OPERATION_RESPONSE, &OperationResponse { code, transaction_id: tid, params: vec![] }).unwrap();
 }
 
 fn serve(listener: TcpListener, content: Vec<u8>, storage_calls: Arc<AtomicUsize>) {
@@ -106,16 +84,17 @@ fn serve_session(listener: &TcpListener, content: &[u8], storage_calls: &AtomicU
     let (mut cmd, _) = listener.accept().unwrap();
     let init = read_packet(&mut cmd).unwrap();
     assert_eq!(init.kind, kind::INIT_COMMAND_REQUEST);
-    let mut ack = 7u32.to_le_bytes().to_vec();
-    ack.extend_from_slice(&[0xAB; 16]);
-    ack.extend(utf16z("ZV-E10"));
-    ack.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    let request = init.parse::<InitCommandRequest>().unwrap();
+    assert_eq!(request.name.to_string(), "Fetch Photos");
+    let mut ack = InitCommandAck { connection_number: 7, guid: [0xAB; 16] }.to_bytes().unwrap();
+    ack.extend(Utf16z::new("ZV-E10").to_bytes().unwrap());
+    ack.extend(0x0001_0000u32.to_le_bytes());
     write_packet(&mut cmd, kind::INIT_COMMAND_ACK, &ack).unwrap();
 
     let (mut ev, _) = listener.accept().unwrap();
     let er = read_packet(&mut ev).unwrap();
     assert_eq!(er.kind, kind::INIT_EVENT_REQUEST);
-    assert_eq!(u32::from_le_bytes(er.body[..4].try_into().unwrap()), 7);
+    assert_eq!(er.parse::<InitEventRequest>().unwrap().connection_number, 7);
     write_packet(&mut ev, kind::INIT_EVENT_ACK, &[]).unwrap();
     // Keep-alive probe: the client must answer on the event channel.
     write_packet(&mut ev, kind::PROBE_REQUEST, &[]).unwrap();
@@ -130,9 +109,7 @@ fn serve_session(listener: &TcpListener, content: &[u8], storage_calls: &AtomicU
             Err(_) => return,
         };
         assert_eq!(p.kind, kind::OPERATION_REQUEST);
-        let opc = u16::from_le_bytes([p.body[4], p.body[5]]);
-        let tid = u32::from_le_bytes(p.body[6..10].try_into().unwrap());
-        let params: Vec<u32> = p.body[10..].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let OperationRequest { code: opc, transaction_id: tid, params, .. } = p.parse().unwrap();
         match opc {
             0x1001 => send_response(&mut cmd, 0x2001, tid, Some(&device_info())),
             0x9210 => {
@@ -165,6 +142,11 @@ fn serve_session(listener: &TcpListener, content: &[u8], storage_calls: &AtomicU
                 send_response(&mut cmd, 0x2001, tid, Some(&object_info(name, content.len() as u32)))
             }
             0x100A => send_response(&mut cmd, 0x2001, tid, Some(&thumb)),
+            // Like a camera that sends RAW files only in one piece: handle 34 is refused
+            // by both partial reads but GetObject works; handle 35 is refused by all.
+            0x9219 | 0x101B if params[0] != 33 => send_response(&mut cmd, 0x2002, tid, None),
+            0x1009 if params[0] == 34 => send_response(&mut cmd, 0x2001, tid, Some(content)),
+            0x1009 => send_response(&mut cmd, 0x2009, tid, None),
             0x9219 => {
                 if Some(chunks_sent) == drop_after_chunks {
                     let _ = cmd.shutdown(std::net::Shutdown::Both);
@@ -214,7 +196,7 @@ fn lists_and_downloads_in_chunks() {
     let chunk = 3 * 1024 * 1024u32;
     let mut got = Vec::new();
     loop {
-        let c = cam.read_chunk(33, got.len() as u64, chunk).unwrap();
+        let c = cam.read_chunk(33, got.len() as u64, chunk, Some(content.len() as u64)).unwrap();
         let n = c.len();
         got.extend(c);
         if (n as u32) < chunk {
@@ -223,11 +205,21 @@ fn lists_and_downloads_in_chunks() {
     }
     assert_eq!(got.len(), content.len());
     assert!(got == content);
-    let tail = cam.read_chunk(33, 3_000_000, chunk).unwrap();
+    let tail = cam.read_chunk(33, 3_000_000, chunk, None).unwrap();
     assert_eq!(&tail[..], &content[3_000_000..3_000_000 + chunk as usize]);
+
+    // A file refused by the partial reads comes whole through GetObject.
+    let whole = cam.read_chunk(34, 0, chunk, Some(content.len() as u64)).unwrap();
+    assert!(whole == content);
+    // A file refused by every read is an error naming the camera's answer...
+    let err = cam.read_chunk(35, 0, chunk, None).unwrap_err().to_string();
+    assert!(err.contains("0x2002"), "{err}");
+    // ...and the fast path stays in use for other files.
+    assert_eq!(cam.read_chunk(33, 0, chunk, None).unwrap().len(), chunk as usize);
 
     let log = cam.take_log();
     assert!(log.iter().any(|l| l.contains("0x9212")));
+    assert!(log.iter().any(|l| l.contains("trying op 0x1009")), "{log:?}");
     cam.close();
     server.join().unwrap();
 }
@@ -259,11 +251,11 @@ fn engine_resumes_after_disconnect() {
     engine.dispatch(UiMsg::Connect { hosts: vec![] });
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    while engine.with_model(|m| m.items.len()) < 2 || engine.with_model(|m| m.inflight.is_some() && m.list_wanted) {
+    while engine.with_model(|m| m.entries.len()) < 2 {
         assert!(Instant::now() < deadline, "listing timed out: {}", engine.view_json(0));
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(engine.with_model(|m| m.items[0].handle), 34, "newest first");
+    assert_eq!(engine.with_model(|m| m.handles[0]), 34, "newest first");
     engine.dispatch_json(r#"{"type":"download","handles":[33]}"#).unwrap();
 
     let finished = loop {

@@ -241,6 +241,7 @@ impl Executor {
                 Cmd::Open { op, hosts } => self.open(op, hosts),
                 Cmd::Close => self.close(),
                 Cmd::List { op } => self.list(op),
+                Cmd::Info { op, handles } => self.info(op, handles),
                 Cmd::Thumb { op, handle } => self.thumb(op, handle),
                 Cmd::Read { op, entry } => self.read(op, &entry),
                 Cmd::After { .. } | Cmd::PersistSaved { .. } => {}
@@ -289,23 +290,32 @@ impl Executor {
         self.send(Msg::OpenFailed { op, error: last });
     }
 
+    /// Lists the object handles only; details are fetched per page with `info`.
     fn list(&mut self, op: u64) {
         let Some(cam) = self.camera.as_mut() else {
             return self.send(Msg::ListFailed { op, error: "沒有連線".into() });
         };
-        let mut handles = match cam.list_handles() {
-            Ok(h) => h,
+        match cam.list_handles() {
+            Ok(mut handles) => {
+                // Handles grow with each new file: newest first.
+                handles.sort_unstable_by(|a, b| b.cmp(a));
+                handles.dedup();
+                self.send(Msg::Listed { op, handles });
+            }
             Err(e) => {
                 self.close();
-                return self.send(Msg::ListFailed { op, error: e.to_string() });
+                self.send(Msg::ListFailed { op, error: e.to_string() });
             }
-        };
-        handles.sort_unstable_by(|a, b| b.cmp(a));
-        handles.dedup();
-        let total = handles.len();
-        let mut entries = Vec::with_capacity(total);
-        for (i, h) in handles.into_iter().enumerate() {
-            let cam = self.camera.as_mut().unwrap();
+        }
+    }
+
+    fn info(&mut self, op: u64, handles: Vec<u32>) {
+        let mut entries = Vec::with_capacity(handles.len());
+        let mut skipped = Vec::new();
+        for h in handles {
+            let Some(cam) = self.camera.as_mut() else {
+                return self.send(Msg::InfoFailed { op, error: "沒有連線".into() });
+            };
             match cam.object_info(h) {
                 Ok(oi) if !oi.is_folder() => entries.push(Entry {
                     handle: h,
@@ -314,18 +324,22 @@ impl Executor {
                     size_known: oi.size_known(),
                     capture_date: oi.capture_date.clone(),
                 }),
-                Ok(_) => {}
+                Ok(_) => skipped.push(h),
                 Err(Error::Io(e)) => {
                     self.close();
-                    return self.send(Msg::ListFailed { op, error: e.to_string() });
+                    // Keep what was read before the link dropped.
+                    if !entries.is_empty() {
+                        self.send(Msg::Infos { op: 0, entries: std::mem::take(&mut entries), skipped: std::mem::take(&mut skipped) });
+                    }
+                    return self.send(Msg::InfoFailed { op, error: e.to_string() });
                 }
-                Err(e) => self.note(format!("object info {h}: {e}")),
-            }
-            if i % 25 == 24 {
-                self.send(Msg::ListProgress { op, entries: entries.clone(), done: i + 1, total });
+                Err(e) => {
+                    self.note(format!("object info {h}: {e}"));
+                    skipped.push(h);
+                }
             }
         }
-        self.send(Msg::Listed { op, entries });
+        self.send(Msg::Infos { op, entries, skipped });
     }
 
     fn thumb(&mut self, op: u64, handle: u32) {
@@ -360,15 +374,19 @@ impl Executor {
         match self.read_once(e, &part) {
             Ok(Some(offset)) => self.send(Msg::Chunk { op, handle: e.handle, offset }),
             Ok(None) => self.send(Msg::Completed { op, handle: e.handle, path: part.to_string_lossy().into_owned() }),
-            Err(error) => {
-                self.close();
-                self.send(Msg::ChunkFailed { op, handle: e.handle, error });
+            Err((error, link_lost)) => {
+                self.note(format!("read {} failed: {error}", e.filename));
+                if link_lost {
+                    self.close();
+                }
+                self.send(Msg::ChunkFailed { op, handle: e.handle, error, link_lost });
             }
         }
     }
 
     /// Appends one chunk. Ok(Some(offset)) = more to come, Ok(None) = file complete.
-    fn read_once(&mut self, e: &Entry, part: &Path) -> Result<Option<u64>, String> {
+    /// An error says whether the link was lost (worth reconnecting and retrying).
+    fn read_once(&mut self, e: &Entry, part: &Path) -> Result<Option<u64>, (String, bool)> {
         let mut offset = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
         if e.size_known && offset > e.size {
             let _ = fs::remove_file(part);
@@ -377,12 +395,20 @@ impl Executor {
         if e.size_known && offset == e.size {
             return Ok(None);
         }
-        let cam = self.camera.as_mut().ok_or("沒有連線")?;
-        let chunk = cam.read_chunk(e.handle, offset, CHUNK).map_err(|x| x.to_string())?;
+        let cam = self.camera.as_mut().ok_or(("沒有連線".to_string(), true))?;
+        let size = e.size_known.then_some(e.size);
+        let chunk = cam.read_chunk(e.handle, offset, CHUNK, size).map_err(|x| {
+            let lost = matches!(x, Error::Io(_));
+            (describe_read_error(&x, &e.filename), lost)
+        })?;
         if !chunk.is_empty() {
-            let mut f = OpenOptions::new().create(true).append(true).open(part).map_err(|x| format!("無法寫入暫存檔：{x}"))?;
-            f.write_all(&chunk).map_err(|x| format!("寫入失敗：{x}"))?;
-            f.flush().map_err(|x| x.to_string())?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part)
+                .map_err(|x| (format!("無法寫入暫存檔：{x}"), false))?;
+            f.write_all(&chunk).map_err(|x| (format!("寫入失敗：{x}"), false))?;
+            f.flush().map_err(|x| (x.to_string(), false))?;
             offset += chunk.len() as u64;
         }
         let eof = chunk.is_empty() || (e.size_known && offset >= e.size) || (!e.size_known && (chunk.len() as u32) < CHUNK);
@@ -390,8 +416,21 @@ impl Executor {
             return Ok(Some(offset));
         }
         if e.size_known && offset != e.size {
-            return Err(format!("檔案大小不符（{offset} / {}）", e.size));
+            return Err((format!("檔案大小不符（{offset} / {}）", e.size), false));
         }
         Ok(None)
+    }
+}
+
+/// A short reason for the status line; the log keeps the codes.
+fn describe_read_error(e: &Error, filename: &str) -> String {
+    match e {
+        Error::Io(x) => format!("連線中斷（{x}）"),
+        Error::Response { op, code } => {
+            let raw = filename.to_ascii_uppercase().ends_with(".ARW");
+            let hint = if raw { "，這台相機的手機傳輸可能不提供 RAW 檔" } else { "" };
+            format!("相機拒絕傳送（0x{op:04X} 回應 0x{code:04X}）{hint}")
+        }
+        other => other.to_string(),
     }
 }

@@ -1,6 +1,7 @@
 //! PTP/IP transport (ISO 15740 / CIPA DC-005): packet framing, the two-channel
 //! handshake, and request/response transactions with optional data phases.
 
+use deku::prelude::*;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -70,71 +71,155 @@ pub struct Packet {
     pub body: Vec<u8>,
 }
 
+impl Packet {
+    /// Decodes the body as `T`, ignoring any bytes after it.
+    pub fn parse<'a, T: DekuContainerRead<'a>>(&'a self) -> Result<T> {
+        parse_prefix(&self.body).map(|(_, v)| v)
+    }
+}
+
+/// Decodes `T` from the front of `b`, returning the rest too.
+pub fn parse_prefix<'a, T: DekuContainerRead<'a>>(b: &'a [u8]) -> Result<(&'a [u8], T)> {
+    let ((rest, _bits), v) = T::from_bytes((b, 0))
+        .map_err(|e| Error::Protocol(format!("bad packet: {e}")))?;
+    Ok((rest, v))
+}
+
+fn encode<T: DekuContainerWrite>(v: &T) -> Result<Vec<u8>> {
+    v.to_bytes().map_err(|e| Error::Protocol(format!("cannot encode packet: {e}")))
+}
+
+/// Every PTP/IP packet starts with its total length and its type.
+#[derive(Debug, Clone, Copy, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct Header {
+    pub length: u32,
+    pub kind: u32,
+}
+
+/// NUL-terminated UTF-16LE string, as used for names in the init packets.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "endian", ctx = "endian: deku::ctx::Endian", ctx_default = "deku::ctx::Endian::Little")]
+pub struct Utf16z {
+    #[deku(until = "|u: &u16| *u == 0")]
+    units: Vec<u16>,
+}
+
+impl Utf16z {
+    pub fn new(s: &str) -> Utf16z {
+        Utf16z { units: s.encode_utf16().filter(|&u| u != 0).chain(std::iter::once(0)).collect() }
+    }
+}
+
+impl fmt::Display for Utf16z {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let units: Vec<u16> = self.units.iter().copied().take_while(|&u| u != 0).collect();
+        f.write_str(&String::from_utf16_lossy(&units))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct InitCommandRequest {
+    pub guid: [u8; 16],
+    pub name: Utf16z,
+    pub protocol_version: u32,
+}
+
+/// The camera's reply to `InitCommandRequest`; its name and version follow and are
+/// read separately, so a camera that leaves them out can still connect.
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct InitCommandAck {
+    pub connection_number: u32,
+    pub guid: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct InitEventRequest {
+    pub connection_number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct InitFail {
+    pub reason: u32,
+}
+
+/// Data phase of an operation request.
+pub mod data_phase {
+    pub const NONE_OR_IN: u32 = 1;
+    pub const OUT: u32 = 2;
+}
+
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct OperationRequest {
+    pub data_phase: u32,
+    pub code: u16,
+    pub transaction_id: u32,
+    #[deku(read_all)]
+    pub params: Vec<u32>,
+}
+
+/// Used for both operation responses and events: a code, a transaction, parameters.
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct OperationResponse {
+    pub code: u16,
+    pub transaction_id: u32,
+    #[deku(read_all)]
+    pub params: Vec<u32>,
+}
+
+pub type Event = OperationResponse;
+
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct StartData {
+    pub transaction_id: u32,
+    pub total_length: u64,
+}
+
+/// Start of a DATA or END_DATA packet; the payload is the rest of the body.
+#[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct DataHeader {
+    pub transaction_id: u32,
+}
+
 pub fn read_packet(s: &mut impl Read) -> Result<Packet> {
     let mut h = [0u8; 8];
     s.read_exact(&mut h)?;
-    let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
-    let kind = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
-    if len < 8 || len > MAX_PACKET {
-        return Err(Error::Protocol(format!("bad packet length {len}")));
+    let (_, Header { length, kind }) = parse_prefix::<Header>(&h)?;
+    if !(8..=MAX_PACKET).contains(&length) {
+        return Err(Error::Protocol(format!("bad packet length {length}")));
     }
-    let mut body = vec![0u8; (len - 8) as usize];
+    let mut body = vec![0u8; (length - 8) as usize];
     s.read_exact(&mut body)?;
     Ok(Packet { kind, body })
 }
 
 pub fn write_packet(s: &mut impl Write, kind: u32, body: &[u8]) -> Result<()> {
-    let len = (body.len() + 8) as u32;
-    let mut buf = Vec::with_capacity(len as usize);
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&kind.to_le_bytes());
+    let header = Header { length: (body.len() + 8) as u32, kind };
+    let mut buf = encode(&header)?;
     buf.extend_from_slice(body);
     s.write_all(&buf)?;
     s.flush()?;
     Ok(())
 }
 
-pub fn utf16z(s: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    for u in s.encode_utf16() {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
-    out.extend_from_slice(&[0, 0]);
-    out
+/// Writes a packet whose body is a deku type.
+pub fn send<T: DekuContainerWrite>(s: &mut impl Write, kind: u32, body: &T) -> Result<()> {
+    write_packet(s, kind, &encode(body)?)
 }
 
-/// Reads a NUL-terminated UTF-16LE string; returns the string and bytes consumed.
-pub fn read_utf16z(b: &[u8]) -> (String, usize) {
-    let mut units = Vec::new();
-    let mut i = 0;
-    while i + 1 < b.len() {
-        let u = u16::from_le_bytes([b[i], b[i + 1]]);
-        i += 2;
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    (String::from_utf16_lossy(&units), i)
-}
-
-fn le32(b: &[u8], at: usize) -> Result<u32> {
-    b.get(at..at + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| Error::Protocol("short packet".into()))
-}
-
-fn le16(b: &[u8], at: usize) -> Result<u16> {
-    b.get(at..at + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| Error::Protocol("short packet".into()))
-}
-
-#[derive(Debug, Clone)]
-pub struct Event {
-    pub code: u16,
-    pub transaction_id: u32,
-    pub params: Vec<u32>,
+/// A DATA or END_DATA packet: the transaction header, then `payload`.
+pub fn send_data(s: &mut impl Write, kind: u32, transaction_id: u32, payload: &[u8]) -> Result<()> {
+    let mut body = encode(&DataHeader { transaction_id })?;
+    body.extend_from_slice(payload);
+    write_packet(s, kind, &body)
 }
 
 #[derive(Debug, Clone)]
@@ -183,24 +268,17 @@ impl Connection {
         cmd.set_read_timeout(Some(timeout))?;
         cmd.set_write_timeout(Some(timeout))?;
 
-        let mut body = Vec::new();
-        body.extend_from_slice(&guid);
-        body.extend_from_slice(&utf16z(name));
-        body.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        write_packet(&mut cmd, kind::INIT_COMMAND_REQUEST, &body)?;
+        let request = InitCommandRequest { guid, name: Utf16z::new(name), protocol_version: PROTOCOL_VERSION };
+        send(&mut cmd, kind::INIT_COMMAND_REQUEST, &request)?;
 
         let ack = read_packet(&mut cmd)?;
         let (connection_number, camera_guid, camera_name) = match ack.kind {
             kind::INIT_COMMAND_ACK => {
-                let n = le32(&ack.body, 0)?;
-                let mut g = [0u8; 16];
-                if ack.body.len() >= 20 {
-                    g.copy_from_slice(&ack.body[4..20]);
-                }
-                let (nm, _) = read_utf16z(ack.body.get(20..).unwrap_or(&[]));
-                (n, g, nm)
+                let (rest, head) = parse_prefix::<InitCommandAck>(&ack.body)?;
+                let name = parse_prefix::<Utf16z>(rest).map(|(_, n)| n.to_string()).unwrap_or_default();
+                (head.connection_number, head.guid, name)
             }
-            kind::INIT_FAIL => return Err(Error::InitFail(le32(&ack.body, 0).unwrap_or(0))),
+            kind::INIT_FAIL => return Err(Error::InitFail(ack.parse::<InitFail>().map(|f| f.reason).unwrap_or(0))),
             k => return Err(Error::Protocol(format!("unexpected packet {k} during init"))),
         };
 
@@ -208,11 +286,11 @@ impl Connection {
         event.set_nodelay(true)?;
         event.set_read_timeout(Some(timeout))?;
         event.set_write_timeout(Some(timeout))?;
-        write_packet(&mut event, kind::INIT_EVENT_REQUEST, &connection_number.to_le_bytes())?;
+        send(&mut event, kind::INIT_EVENT_REQUEST, &InitEventRequest { connection_number })?;
         let eack = read_packet(&mut event)?;
         match eack.kind {
             kind::INIT_EVENT_ACK => {}
-            kind::INIT_FAIL => return Err(Error::InitFail(le32(&eack.body, 0).unwrap_or(0))),
+            kind::INIT_FAIL => return Err(Error::InitFail(eack.parse::<InitFail>().map(|f| f.reason).unwrap_or(0))),
             k => return Err(Error::Protocol(format!("unexpected packet {k} on event channel"))),
         }
         // The event channel can stay quiet for a long time: block without timeout.
@@ -226,13 +304,9 @@ impl Connection {
             .spawn(move || loop {
                 match read_packet(&mut ev_reader) {
                     Ok(p) if p.kind == kind::EVENT => {
-                        if let (Ok(code), Ok(tid)) = (le16(&p.body, 0), le32(&p.body, 2)) {
-                            let params = p.body[6..]
-                                .chunks_exact(4)
-                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                .collect();
+                        if let Ok(e) = p.parse::<Event>() {
                             let mut q = ev2.lock().unwrap();
-                            q.push_back(Event { code, transaction_id: tid, params });
+                            q.push_back(e);
                             while q.len() > 256 {
                                 q.pop_front();
                             }
@@ -298,24 +372,17 @@ impl Connection {
             return Err(Error::Protocol("too many parameters".into()));
         }
         let tid = self.tid();
-        let mut body = Vec::with_capacity(10 + 4 * params.len());
-        body.extend_from_slice(&(if out.is_some() { 2u32 } else { 1u32 }).to_le_bytes());
-        body.extend_from_slice(&op.to_le_bytes());
-        body.extend_from_slice(&tid.to_le_bytes());
-        for p in params {
-            body.extend_from_slice(&p.to_le_bytes());
-        }
-        write_packet(&mut self.cmd, kind::OPERATION_REQUEST, &body)?;
+        let request = OperationRequest {
+            data_phase: if out.is_some() { data_phase::OUT } else { data_phase::NONE_OR_IN },
+            code: op,
+            transaction_id: tid,
+            params: params.to_vec(),
+        };
+        send(&mut self.cmd, kind::OPERATION_REQUEST, &request)?;
 
         if let Some(d) = out {
-            let mut sd = Vec::with_capacity(12);
-            sd.extend_from_slice(&tid.to_le_bytes());
-            sd.extend_from_slice(&(d.len() as u64).to_le_bytes());
-            write_packet(&mut self.cmd, kind::START_DATA, &sd)?;
-            let mut ed = Vec::with_capacity(4 + d.len());
-            ed.extend_from_slice(&tid.to_le_bytes());
-            ed.extend_from_slice(d);
-            write_packet(&mut self.cmd, kind::END_DATA, &ed)?;
+            send(&mut self.cmd, kind::START_DATA, &StartData { transaction_id: tid, total_length: d.len() as u64 })?;
+            send_data(&mut self.cmd, kind::END_DATA, tid, d)?;
         }
 
         let mut data = Vec::new();
@@ -323,28 +390,16 @@ impl Connection {
             let p = read_packet(&mut self.cmd)?;
             match p.kind {
                 kind::START_DATA => {
-                    let total = p
-                        .body
-                        .get(4..12)
-                        .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
-                        .unwrap_or(0);
+                    let total = p.parse::<StartData>().map(|s| s.total_length).unwrap_or(0);
                     data.reserve(total.min(MAX_PACKET as u64) as usize);
                 }
                 kind::DATA | kind::END_DATA => {
-                    if p.body.len() >= 4 {
-                        data.extend_from_slice(&p.body[4..]);
-                    }
+                    let (payload, _) = parse_prefix::<DataHeader>(&p.body)?;
+                    data.extend_from_slice(payload);
                 }
                 kind::OPERATION_RESPONSE => {
-                    let code = le16(&p.body, 0)?;
-                    let params = p
-                        .body
-                        .get(6..)
-                        .unwrap_or(&[])
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    return Ok(Response { code, params, data });
+                    let r = p.parse::<OperationResponse>()?;
+                    return Ok(Response { code: r.code, params: r.params, data });
                 }
                 kind::PROBE_REQUEST => {
                     write_packet(&mut self.cmd, kind::PROBE_RESPONSE, &[])?;

@@ -45,9 +45,43 @@ pub struct Camera {
     conn: Connection,
     pub device_info: Option<DeviceInfo>,
     pub storages: Vec<u32>,
-    use_large_object: bool,
+    /// The first read method to try; lowered only when the camera says an operation
+    /// is not supported at all.
+    read_method: ReadMethod,
     log: Vec<String>,
 }
+
+/// Ways to read a file, fastest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMethod {
+    /// Sony SDIO_GetPartialLargeObject: 64-bit offsets, resumable.
+    LargeObject,
+    /// Standard GetPartialObject: 32-bit offsets, resumable.
+    PartialObject,
+    /// Standard GetObject: the whole file at once.
+    WholeObject,
+}
+
+impl ReadMethod {
+    fn next(self) -> Option<ReadMethod> {
+        match self {
+            ReadMethod::LargeObject => Some(ReadMethod::PartialObject),
+            ReadMethod::PartialObject => Some(ReadMethod::WholeObject),
+            ReadMethod::WholeObject => None,
+        }
+    }
+
+    fn op(self) -> u16 {
+        match self {
+            ReadMethod::LargeObject => op::SDIO_GET_PARTIAL_LARGE_OBJECT,
+            ReadMethod::PartialObject => op::GET_PARTIAL_OBJECT,
+            ReadMethod::WholeObject => op::GET_OBJECT,
+        }
+    }
+}
+
+/// Files above this size are never read in one GetObject.
+const WHOLE_OBJECT_LIMIT: u64 = 256 * 1024 * 1024;
 
 impl Camera {
     fn note(&mut self, s: String) {
@@ -83,7 +117,7 @@ impl Camera {
             conn,
             device_info: None,
             storages: Vec::new(),
-            use_large_object: true,
+            read_method: ReadMethod::LargeObject,
             log: Vec::new(),
         };
         let cname = cam.conn.camera_name.clone();
@@ -128,9 +162,17 @@ impl Camera {
             cam.try_op(op::SDIO_SET_CONTENTS_TRANSFER_MODE, &[opts.transfer_mode, 1, 0])?;
         }
         if let Some(d) = &cam.device_info {
-            if !d.operations.is_empty() && !d.supports(op::SDIO_GET_PARTIAL_LARGE_OBJECT) {
-                cam.use_large_object = false;
+            let has = |o: u16| d.operations.is_empty() || d.supports(o);
+            let line = format!(
+                "read ops: 0x9219={} 0x101B={} 0x1009={}",
+                has(op::SDIO_GET_PARTIAL_LARGE_OBJECT),
+                has(op::GET_PARTIAL_OBJECT),
+                has(op::GET_OBJECT)
+            );
+            if !has(op::SDIO_GET_PARTIAL_LARGE_OBJECT) {
+                cam.read_method = ReadMethod::PartialObject;
             }
+            cam.note(line);
         }
 
         // The camera may take a moment to expose its storage after the mode switch.
@@ -204,24 +246,57 @@ impl Camera {
 
     /// Reads up to `max` bytes of an object starting at `offset`.
     /// A result shorter than `max` means the end of the file was reached.
-    pub fn read_chunk(&mut self, handle: u32, offset: u64, max: u32) -> Result<Vec<u8>> {
-        if self.use_large_object {
-            let lo = (offset & 0xFFFF_FFFF) as u32;
-            let hi = (offset >> 32) as u32;
-            let r = self.conn.transaction(op::SDIO_GET_PARTIAL_LARGE_OBJECT, &[handle, lo, hi, max])?;
-            if r.ok() {
-                return Ok(r.data);
+    /// Reads up to `max` bytes of `handle` starting at `offset`. `size` is the file's
+    /// size when known. If the camera refuses one read method, the next is tried.
+    pub fn read_chunk(&mut self, handle: u32, offset: u64, max: u32, size: Option<u64>) -> Result<Vec<u8>> {
+        let mut method = self.read_method;
+        let mut refusal = None;
+        loop {
+            let skip = match method {
+                ReadMethod::PartialObject => offset > u32::MAX as u64,
+                ReadMethod::WholeObject => size.is_some_and(|s| s > WHOLE_OBJECT_LIMIT),
+                ReadMethod::LargeObject => false,
+            } || self.device_info.as_ref().is_some_and(|d| !d.operations.is_empty() && !d.supports(method.op()));
+            if !skip {
+                let o = method.op();
+                let params = match method {
+                    ReadMethod::LargeObject => vec![handle, (offset & 0xFFFF_FFFF) as u32, (offset >> 32) as u32, max],
+                    ReadMethod::PartialObject => vec![handle, offset as u32, max],
+                    ReadMethod::WholeObject => vec![handle],
+                };
+                let r = self.conn.transaction(o, &params)?;
+                let empty_at_start = r.ok() && r.data.is_empty() && offset == 0 && size != Some(0);
+                if offset == 0 || !r.ok() || empty_at_start {
+                    self.note(format!("op 0x{o:04X} {params:?} -> 0x{:04X} ({} bytes)", r.code, r.data.len()));
+                }
+                if r.ok() && !empty_at_start {
+                    if method == ReadMethod::WholeObject {
+                        let start = (offset as usize).min(r.data.len());
+                        return Ok(r.data[start..].to_vec());
+                    }
+                    return Ok(r.data);
+                }
+                if r.code == rc::OPERATION_NOT_SUPPORTED && method == self.read_method {
+                    if let Some(n) = method.next() {
+                        self.read_method = n;
+                    }
+                }
+                refusal.get_or_insert(if r.ok() {
+                    Error::Protocol("相機傳回空的檔案".into())
+                } else {
+                    Error::Response { op: o, code: r.code }
+                });
             }
-            if r.code != rc::OPERATION_NOT_SUPPORTED {
-                return Err(Error::Response { op: op::SDIO_GET_PARTIAL_LARGE_OBJECT, code: r.code });
+            match method.next() {
+                Some(n) => {
+                    self.note(format!("trying op 0x{:04X} for {handle}", n.op()));
+                    method = n;
+                }
+                None => {
+                    return Err(refusal.unwrap_or_else(|| Error::Protocol("相機沒有可用的讀檔指令".into())));
+                }
             }
-            self.use_large_object = false;
-            self.note("SDIO_GetPartialLargeObject not supported, using GetPartialObject".into());
         }
-        if offset > u32::MAX as u64 {
-            return Err(Error::Protocol("file too large for GetPartialObject".into()));
-        }
-        Ok(self.conn.call(op::GET_PARTIAL_OBJECT, &[handle, offset as u32, max])?.data)
     }
 
     /// Ends the session politely, without waiting long on a link that is already gone.

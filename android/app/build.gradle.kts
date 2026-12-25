@@ -52,4 +52,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
+    // Google code scanner: Google's own scan screen, no camera permission needed.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }

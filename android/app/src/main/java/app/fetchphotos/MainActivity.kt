@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +59,8 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,6 +75,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import kotlinx.coroutines.flow.distinctUntilChanged
+import org.json.JSONObject
 
 /** What the screen shows; replaced as a whole whenever the service reports a change. */
 data class Snapshot(
@@ -90,6 +98,9 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
     private var snapshot by mutableStateOf(Snapshot())
     private var selected by mutableStateOf(setOf<Int>())
     private var showLog by mutableStateOf(false)
+    private var ssidInput by mutableStateOf("")
+    private var passInput by mutableStateOf("")
+    private var scanMessage by mutableStateOf("")
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -106,9 +117,22 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
+        ssidInput = prefs.ssid
+        passInput = prefs.password
         setContent { ZvTheme { Screen() } }
         requestNeededPermissions()
         bindService(Intent(this, TransferService::class.java), connection, Context.BIND_AUTO_CREATE)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Coming back from Lightcraft: pick up new exports.
+        service?.rescanEdits()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        service?.rescanEdits()
     }
 
     override fun onDestroy() {
@@ -128,15 +152,29 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             version = snapshot.version + 1,
         )
         // Drop selections of files that are now saved or already queued.
-        val done = v.items.filter { it.saved || it.queued }.map { it.handle }.toSet()
+        val done = v.items.filter { it.saved || it.queued || !it.loaded }.map { it.handle }.toSet()
         if (selected.any { it in done }) selected = selected - done
+    }
+
+    /** Puts the whole log on the clipboard, so it can be pasted into a message. */
+    private fun copyLog(text: String) {
+        getSystemService(android.content.ClipboardManager::class.java)
+            .setPrimaryClip(android.content.ClipData.newPlainText("Fetch Photos 記錄", text))
+        // Android 13 and later show their own confirmation.
+        if (Build.VERSION.SDK_INT < 33) {
+            android.widget.Toast.makeText(this, "已複製記錄", android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun requestNeededPermissions() {
         val wanted = if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.NEARBY_WIFI_DEVICES)
+            arrayOf(
+                Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+                Manifest.permission.READ_MEDIA_IMAGES,
+            )
         } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
@@ -147,6 +185,27 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
         prefs.password = pass
         startForegroundService(Intent(this, TransferService::class.java))
         service?.connect(ssid, pass, useCurrentWifi)
+    }
+
+    /** Reads the QR code on the camera's Connect screen, fills in the Wi-Fi details and connects. */
+    private fun scanCameraQr() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { barcode ->
+                val json = barcode.rawValue?.let { Native.parseCameraQr(it) }
+                if (json == null) {
+                    scanMessage = "這不是相機的連線 QR Code"
+                    return@addOnSuccessListener
+                }
+                val o = JSONObject(json)
+                ssidInput = o.getString("ssid")
+                passInput = o.getString("password")
+                scanMessage = "已讀取 ${o.optString("model", "相機")} 的連線資料"
+                connect(ssidInput, passInput, false)
+            }
+            .addOnFailureListener { e -> scanMessage = "掃描失敗：${e.message ?: e}" }
     }
 
     private fun startDownload() {
@@ -163,7 +222,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     private fun selectUnsaved() {
         val v = service?.view ?: return
-        selected = selected + v.items.filter { !it.saved && !it.queued }.map { it.handle }
+        selected = selected + v.items.filter { it.loaded && !it.saved && !it.queued }.map { it.handle }
     }
 
     private fun openBatterySettings() {
@@ -217,6 +276,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
             AlertDialog(
                 onDismissRequest = { showLog = false },
                 confirmButton = { TextButton(onClick = { showLog = false }) { Text("關閉") } },
+                dismissButton = { TextButton(onClick = { copyLog(text) }) { Text("複製記錄") } },
                 title = { Text("連線記錄") },
                 text = {
                     Text(
@@ -259,34 +319,43 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     @Composable
     private fun ConnectForm() {
-        var ssid by remember { mutableStateOf(prefs.ssid) }
-        var pass by remember { mutableStateOf(prefs.password) }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "相機：MENU → 網路 → 智慧型手機連線 → 連線，把畫面上的 SSID 與密碼填在這裡。",
+                "相機：MENU → 網路 → 智慧型手機連線 → 連線，然後掃描相機畫面上的 QR Code。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Button(onClick = { scanCameraQr() }, modifier = Modifier.fillMaxWidth()) {
+                Text("掃描相機 QR Code")
+            }
+            if (scanMessage.isNotEmpty()) {
+                Text(scanMessage, style = MaterialTheme.typography.bodySmall)
+            }
+            Text(
+                "或手動輸入相機顯示的 SSID 與密碼：",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             OutlinedTextField(
-                value = ssid,
-                onValueChange = { ssid = it.trim() },
-                label = { Text("SSID（DIRECT-xxxx）") },
+                value = ssidInput,
+                onValueChange = { ssidInput = it.trim() },
+                label = { Text("SSID（例如 DIRECT-xxxx:ZV-E10）") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
-                value = pass,
-                onValueChange = { pass = it },
+                value = passInput,
+                onValueChange = { passInput = it },
                 label = { Text("密碼") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { connect(ssid, pass, false) }, enabled = ssid.isNotEmpty()) {
-                    Text("連線相機")
+                OutlinedButton(onClick = { connect(ssidInput, passInput, false) }, enabled = ssidInput.isNotEmpty()) {
+                    Text("用密碼連線")
                 }
-                OutlinedButton(onClick = { connect(ssid, pass, true) }) {
+                OutlinedButton(onClick = { connect(ssidInput, passInput, true) }) {
                     Text("用目前的 Wi-Fi")
                 }
             }
@@ -295,7 +364,18 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
 
     @Composable
     private fun Grid(snap: Snapshot) {
+        val state = rememberLazyGridState()
+        // Report the visible page; the engine loads details and thumbnails for it only.
+        LaunchedEffect(state) {
+            snapshotFlow {
+                val visibleItems = state.layoutInfo.visibleItemsInfo
+                (visibleItems.firstOrNull()?.index ?: 0) to (visibleItems.lastOrNull()?.index ?: 0)
+            }
+                .distinctUntilChanged()
+                .collect { (from, to) -> service?.visible(from, to) }
+        }
         LazyVerticalGrid(
+            state = state,
             columns = GridCells.Adaptive(minSize = 108.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -320,7 +400,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 .clip(shape)
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .border(3.dp, outline, shape)
-                .clickable(enabled = !item.queued) { toggle(item.handle) },
+                .clickable(enabled = item.loaded && !item.queued) { toggle(item.handle) },
         ) {
             if (bmp != null) {
                 Image(
@@ -330,7 +410,7 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            Surface(
+            if (item.loaded) Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -354,6 +434,20 @@ class MainActivity : ComponentActivity(), TransferService.Listener {
                 ) {
                     Text(
                         "排隊中",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            } else if (item.edited) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        "已修圖",
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                     )

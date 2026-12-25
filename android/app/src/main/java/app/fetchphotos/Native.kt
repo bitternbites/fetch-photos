@@ -28,6 +28,9 @@ object Native {
     /** JPEG thumbnail bytes the engine has loaded, or null. */
     @JvmStatic external fun engineThumb(engine: Long, handle: Int): ByteArray?
 
+    /** Parses the camera's Wi-Fi QR code; JSON {ssid, password, model, mac}, or null if it is not one. */
+    @JvmStatic external fun parseCameraQr(text: String): String?
+
     /** Log lines since the last call. */
     @JvmStatic external fun engineLog(engine: Long): String?
 }

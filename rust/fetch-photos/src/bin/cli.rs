@@ -70,7 +70,7 @@ fn main() {
             let mut offset = f.seek(SeekFrom::End(0)).unwrap();
             let mut cam = open(&args[1]);
             loop {
-                let chunk = cam.read_chunk(handle, offset, CHUNK).unwrap_or_else(|e| {
+                let chunk = cam.read_chunk(handle, offset, CHUNK, None).unwrap_or_else(|e| {
                     eprintln!("stopped at {offset} bytes: {e} (run again to resume)");
                     std::process::exit(1)
                 });

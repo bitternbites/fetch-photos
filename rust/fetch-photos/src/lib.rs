@@ -5,6 +5,7 @@ pub mod core;
 pub mod runtime;
 pub mod ptp;
 pub mod ptpip;
+pub mod qr;
 pub mod ssdp;
 
 #[cfg(target_os = "android")]

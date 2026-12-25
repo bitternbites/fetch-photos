@@ -1,4 +1,6 @@
-//! PTP operation codes and dataset parsing (DeviceInfo, ObjectInfo).
+//! PTP operation codes and datasets (DeviceInfo, ObjectInfo), declared with deku.
+
+use deku::prelude::*;
 
 pub mod op {
     pub const GET_DEVICE_INFO: u16 = 0x1001;
@@ -30,67 +32,91 @@ pub mod rc {
 
 pub const FORMAT_ASSOCIATION: u16 = 0x3001;
 
-/// Cursor over a little-endian PTP dataset.
-pub struct Reader<'a> {
-    b: &'a [u8],
-    pos: usize,
+/// Parses a dataset, returning it and the bytes left after it.
+fn parse_prefix<'a, T: DekuContainerRead<'a>>(b: &'a [u8]) -> Option<(&'a [u8], T)> {
+    let ((rest, _bits), v) = T::from_bytes((b, 0)).ok()?;
+    Some((rest, v))
 }
 
-impl<'a> Reader<'a> {
-    pub fn new(b: &'a [u8]) -> Self {
-        Reader { b, pos: 0 }
-    }
+/// PTP string: u8 count of UTF-16LE units including the terminator, then the units.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "endian", ctx = "endian: deku::ctx::Endian", ctx_default = "deku::ctx::Endian::Little")]
+pub struct PtpString {
+    count: u8,
+    #[deku(count = "count")]
+    units: Vec<u16>,
+}
 
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.b.get(self.pos..self.pos + n)?;
-        self.pos += n;
-        Some(s)
-    }
-
-    pub fn u8(&mut self) -> Option<u8> {
-        self.take(1).map(|s| s[0])
-    }
-    pub fn u16(&mut self) -> Option<u16> {
-        self.take(2).map(|s| u16::from_le_bytes([s[0], s[1]]))
-    }
-    pub fn u32(&mut self) -> Option<u32> {
-        self.take(4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    /// PTP string: u8 count of UTF-16 units including the terminator, then the units.
-    pub fn string(&mut self) -> Option<String> {
-        let n = self.u8()? as usize;
-        if n == 0 {
-            return Some(String::new());
+impl PtpString {
+    pub fn new(s: &str) -> PtpString {
+        if s.is_empty() {
+            return PtpString::default();
         }
-        let raw = self.take(n * 2)?;
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&u| u != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&units))
+        let units: Vec<u16> = s.encode_utf16().take(254).chain(std::iter::once(0)).collect();
+        PtpString { count: units.len() as u8, units }
     }
+}
 
-    pub fn array_u16(&mut self) -> Option<Vec<u16>> {
-        let n = self.u32()? as usize;
-        if n > 100_000 {
-            return None;
-        }
-        (0..n).map(|_| self.u16()).collect()
+impl std::fmt::Display for PtpString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let units: Vec<u16> = self.units.iter().copied().take_while(|&u| u != 0).collect();
+        f.write_str(&String::from_utf16_lossy(&units))
     }
+}
 
-    pub fn array_u32(&mut self) -> Option<Vec<u32>> {
-        let n = self.u32()? as usize;
-        if n > 1_000_000 {
-            return None;
-        }
-        (0..n).map(|_| self.u32()).collect()
+/// PTP array of u16: u32 count, then the elements.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "endian", ctx = "endian: deku::ctx::Endian", ctx_default = "deku::ctx::Endian::Little")]
+pub struct U16Array {
+    #[deku(assert = "*count <= 100_000")]
+    count: u32,
+    #[deku(count = "count")]
+    pub items: Vec<u16>,
+}
+
+impl U16Array {
+    pub fn new(items: &[u16]) -> U16Array {
+        U16Array { count: items.len() as u32, items: items.to_vec() }
+    }
+}
+
+/// PTP array of u32: u32 count, then the elements.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "endian", ctx = "endian: deku::ctx::Endian", ctx_default = "deku::ctx::Endian::Little")]
+pub struct U32Array {
+    #[deku(assert = "*count <= 1_000_000")]
+    count: u32,
+    #[deku(count = "count")]
+    pub items: Vec<u32>,
+}
+
+impl U32Array {
+    pub fn new(items: &[u32]) -> U32Array {
+        U32Array { count: items.len() as u32, items: items.to_vec() }
     }
 }
 
 pub fn parse_u32_array(b: &[u8]) -> Vec<u32> {
-    Reader::new(b).array_u32().unwrap_or_default()
+    parse_prefix::<U32Array>(b).map(|(_, a)| a.items).unwrap_or_default()
+}
+
+/// DeviceInfo dataset (PTP 5.5.1) up to the model; the optional strings after it
+/// (device version, serial number) are read separately.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct DeviceInfoDataset {
+    pub standard_version: u16,
+    pub vendor_extension_id: u32,
+    pub vendor_extension_version: u16,
+    pub vendor_extension_desc: PtpString,
+    pub functional_mode: u16,
+    pub operations: U16Array,
+    pub events: U16Array,
+    pub device_properties: U16Array,
+    pub capture_formats: U16Array,
+    pub image_formats: U16Array,
+    pub manufacturer: PtpString,
+    pub model: PtpString,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -104,26 +130,43 @@ pub struct DeviceInfo {
 
 impl DeviceInfo {
     pub fn parse(b: &[u8]) -> Option<DeviceInfo> {
-        let mut r = Reader::new(b);
-        let _standard_version = r.u16()?;
-        let vendor_extension_id = r.u32()?;
-        let _vendor_ext_version = r.u16()?;
-        let _vendor_ext_desc = r.string()?;
-        let _functional_mode = r.u16()?;
-        let operations = r.array_u16()?;
-        let _events = r.array_u16()?;
-        let _props = r.array_u16()?;
-        let _capture_formats = r.array_u16()?;
-        let _image_formats = r.array_u16()?;
-        let manufacturer = r.string()?;
-        let model = r.string()?;
-        let device_version = r.string().unwrap_or_default();
-        Some(DeviceInfo { vendor_extension_id, operations, manufacturer, model, device_version })
+        let (rest, d) = parse_prefix::<DeviceInfoDataset>(b)?;
+        let device_version = parse_prefix::<PtpString>(rest).map(|(_, s)| s.to_string()).unwrap_or_default();
+        Some(DeviceInfo {
+            vendor_extension_id: d.vendor_extension_id,
+            operations: d.operations.items,
+            manufacturer: d.manufacturer.to_string(),
+            model: d.model.to_string(),
+            device_version,
+        })
     }
 
     pub fn supports(&self, op: u16) -> bool {
         self.operations.contains(&op)
     }
+}
+
+/// ObjectInfo dataset (PTP 5.5.2) up to the filename; the dates after it are read
+/// separately, since some cameras end the dataset early.
+#[derive(Debug, Clone, Default, PartialEq, DekuRead, DekuWrite)]
+#[deku(endian = "little")]
+pub struct ObjectInfoDataset {
+    pub storage_id: u32,
+    pub format: u16,
+    pub protection_status: u16,
+    pub compressed_size: u32,
+    pub thumb_format: u16,
+    pub thumb_compressed_size: u32,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub image_bit_depth: u32,
+    pub parent: u32,
+    pub association_type: u16,
+    pub association_desc: u32,
+    pub sequence_number: u32,
+    pub filename: PtpString,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -143,35 +186,22 @@ pub struct ObjectInfo {
 
 impl ObjectInfo {
     pub fn parse(b: &[u8]) -> Option<ObjectInfo> {
-        let mut r = Reader::new(b);
-        let storage_id = r.u32()?;
-        let format = r.u16()?;
-        let _protection = r.u16()?;
-        let compressed_size = r.u32()?;
-        let thumb_format = r.u16()?;
-        let thumb_size = r.u32()?;
-        let _thumb_w = r.u32()?;
-        let _thumb_h = r.u32()?;
-        let image_width = r.u32()?;
-        let image_height = r.u32()?;
-        let _bit_depth = r.u32()?;
-        let parent = r.u32()?;
-        let _assoc_type = r.u16()?;
-        let _assoc_desc = r.u32()?;
-        let _seq = r.u32()?;
-        let filename = r.string()?;
-        let capture_date = r.string().unwrap_or_default();
-        let modification_date = r.string().unwrap_or_default();
+        let (rest, d) = parse_prefix::<ObjectInfoDataset>(b)?;
+        let (rest, capture_date) = match parse_prefix::<PtpString>(rest) {
+            Some((r, s)) => (r, s.to_string()),
+            None => (rest, String::new()),
+        };
+        let modification_date = parse_prefix::<PtpString>(rest).map(|(_, s)| s.to_string()).unwrap_or_default();
         Some(ObjectInfo {
-            storage_id,
-            format,
-            compressed_size,
-            thumb_format,
-            thumb_size,
-            image_width,
-            image_height,
-            parent,
-            filename,
+            storage_id: d.storage_id,
+            format: d.format,
+            compressed_size: d.compressed_size,
+            thumb_format: d.thumb_format,
+            thumb_size: d.thumb_compressed_size,
+            image_width: d.image_width,
+            image_height: d.image_height,
+            parent: d.parent,
+            filename: d.filename.to_string(),
             capture_date,
             modification_date,
         })
@@ -223,37 +253,55 @@ impl ObjectInfo {
 mod tests {
     use super::*;
 
-    fn ptp_string(s: &str) -> Vec<u8> {
-        let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut v = vec![units.len() as u8];
-        for u in units {
-            v.extend_from_slice(&u.to_le_bytes());
+    fn object_info_bytes() -> Vec<u8> {
+        let mut b = ObjectInfoDataset {
+            storage_id: 0x0001_0001,
+            format: 0x3801,
+            compressed_size: 123456,
+            thumb_format: 0x3808,
+            thumb_compressed_size: 5000,
+            thumb_width: 160,
+            thumb_height: 120,
+            image_width: 6000,
+            image_height: 4000,
+            image_bit_depth: 24,
+            parent: 7,
+            filename: PtpString::new("DSC01234.JPG"),
+            ..Default::default()
         }
-        v
+        .to_bytes()
+        .unwrap();
+        b.extend(PtpString::new("20261225T101500").to_bytes().unwrap());
+        b.extend(PtpString::new("").to_bytes().unwrap());
+        b
     }
 
     #[test]
     fn parses_object_info() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&0x0001_0001u32.to_le_bytes());
-        b.extend_from_slice(&0x3801u16.to_le_bytes());
-        b.extend_from_slice(&0u16.to_le_bytes());
-        b.extend_from_slice(&123456u32.to_le_bytes());
-        b.extend_from_slice(&0x3808u16.to_le_bytes());
-        b.extend_from_slice(&5000u32.to_le_bytes());
-        for v in [160u32, 120, 6000, 4000, 24, 7] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        b.extend_from_slice(&0u16.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend(ptp_string("DSC01234.JPG"));
-        b.extend(ptp_string("20261225T101500"));
-        b.extend(ptp_string(""));
+        let b = object_info_bytes();
+        // Same layout as the spec: 52 fixed bytes, then the filename.
+        assert_eq!(b[52], 13);
         let oi = ObjectInfo::parse(&b).unwrap();
         assert_eq!(oi.filename, "DSC01234.JPG");
         assert_eq!(oi.compressed_size, 123456);
         assert_eq!(oi.parent, 7);
+        assert_eq!(oi.capture_date, "20261225T101500");
         assert!(oi.to_json(33).contains("\"filename\":\"DSC01234.JPG\""));
+    }
+
+    #[test]
+    fn object_info_without_dates_still_parses() {
+        let b = object_info_bytes();
+        let oi = ObjectInfo::parse(&b[..52 + 1 + 26]).unwrap();
+        assert_eq!(oi.filename, "DSC01234.JPG");
+        assert_eq!(oi.capture_date, "");
+    }
+
+    #[test]
+    fn rejects_huge_array_counts() {
+        let mut b = u32::MAX.to_le_bytes().to_vec();
+        b.extend([0; 8]);
+        assert!(parse_u32_array(&b).is_empty());
+        assert_eq!(parse_u32_array(&U32Array::new(&[33, 34]).to_bytes().unwrap()), vec![33, 34]);
     }
 }
