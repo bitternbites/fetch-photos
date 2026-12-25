@@ -1,0 +1,1359 @@
+//! The app's logic as Model-View-Update. `update` changes the model without
+//! I/O and returns the camera work and timers as `Cmd`s, whose results come
+//! back as `Msg`s, so only one camera command is ever in flight.
+//!
+//! Listing reads only the object handles. Details and thumbnails load in small
+//! batches around what the user sees, which the app reports as `Visible`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
+
+pub const DOWNLOAD_ATTEMPTS: u32 = 8;
+pub const OPEN_ATTEMPTS: u32 = 3;
+/// How long the camera's Wi-Fi may take to come back before an attempt fails.
+pub const NETWORK_DEADLINE: Duration = Duration::from_secs(30);
+/// Retries wait this long times the attempt number, up to the longest cooldown.
+pub const RETRY_COOLDOWN: Duration = Duration::from_millis(1500);
+pub const RETRY_LONGEST_COOLDOWN: Duration = Duration::from_secs(9);
+/// File details fetched per camera command, and positions loaded before and
+/// after what is on screen.
+pub const INFO_BATCH: usize = 12;
+pub const PREFETCH_BEHIND: usize = 6;
+pub const PREFETCH_AHEAD: usize = 18;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub handle: u32,
+    pub filename: String,
+    pub size: u64,
+    pub size_known: bool,
+    pub capture_date: String,
+}
+
+impl Entry {
+    pub fn key(&self) -> String {
+        format!("{}|{}", self.filename, self.size)
+    }
+}
+
+/// A complete file waiting for the app to move it into the gallery.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Finished {
+    pub filename: String,
+    pub path: String,
+    pub key: String,
+}
+
+/// A photo that Lightcraft exported, as the app read it from the gallery.
+/// `date` is the EXIF DateTimeOriginal such as "2026:12:25 10:10:10", `model`
+/// the EXIF Model such as "ZV-E10", and both are empty when missing.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditedPhoto {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Lightcraft exports, indexed for matching against camera files. `dates`
+/// maps a capture time to the camera models seen at that time, where an empty
+/// model is unknown. `names` holds the file-name stems of exports that carried
+/// no capture time.
+#[derive(Debug, Clone, Default)]
+pub struct EditedIndex {
+    pub dates: BTreeMap<String, Vec<String>>,
+    pub names: BTreeSet<String>,
+    pub count: usize,
+}
+
+impl EditedIndex {
+    pub fn new(photos: &[EditedPhoto]) -> EditedIndex {
+        let mut ix = EditedIndex {
+            count: photos.len(),
+            ..Default::default()
+        };
+        for p in photos {
+            match date_key(&p.date) {
+                Some(d) => ix
+                    .dates
+                    .entry(d)
+                    .or_default()
+                    .push(p.model.trim().to_ascii_uppercase()),
+                None => {
+                    if let Some(n) = name_key(&p.name) {
+                        ix.names.insert(n);
+                    }
+                }
+            }
+        }
+        ix
+    }
+
+    /// Tells whether `e`, on a camera of model `camera`, has an edited export.
+    pub fn matches(&self, e: &Entry, camera: &str) -> bool {
+        let camera = camera.trim().to_ascii_uppercase();
+        if let Some(models) = date_key(&e.capture_date).and_then(|d| self.dates.get(&d)) {
+            let same = |m: &String| {
+                m.is_empty()
+                    || camera.is_empty()
+                    || m.contains(&camera)
+                    || camera.contains(m.as_str())
+            };
+            if models.iter().any(same) {
+                return true;
+            }
+        }
+        name_key(&e.filename).is_some_and(|n| self.names.contains(&n))
+    }
+}
+
+/// Messages the app sends as JSON tagged by a "type" field.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UiMsg {
+    Connect {
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+    Disconnect,
+    Refresh,
+    Download {
+        handles: Vec<u32>,
+    },
+    Cancel,
+    /// Reports that the camera's Wi-Fi became usable, with candidate addresses,
+    /// or was lost.
+    Network {
+        ready: bool,
+        #[serde(default)]
+        hosts: Vec<String>,
+    },
+    /// Reports the inclusive range of positions on screen.
+    Visible {
+        from: usize,
+        to: usize,
+    },
+    /// Lists every Lightcraft export now in the gallery.
+    Edited {
+        photos: Vec<EditedPhoto>,
+    },
+    GallerySaved {
+        key: String,
+    },
+    GalleryFailed {
+        key: String,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    Ui(UiMsg),
+    Opened {
+        op: u64,
+        host: String,
+        model: String,
+    },
+    OpenFailed {
+        op: u64,
+        error: String,
+    },
+    /// Lists all object handles, newest first.
+    Listed {
+        op: u64,
+        handles: Vec<u32>,
+    },
+    ListFailed {
+        op: u64,
+        error: String,
+    },
+    /// Gives details for a batch, where `skipped` holds folders and handles the
+    /// camera could not describe.
+    Infos {
+        op: u64,
+        entries: Vec<Entry>,
+        skipped: Vec<u32>,
+    },
+    InfoFailed {
+        op: u64,
+        error: String,
+    },
+    ThumbLoaded {
+        op: u64,
+        handle: u32,
+    },
+    ThumbFailed {
+        op: u64,
+        handle: u32,
+        error: String,
+        link_lost: bool,
+    },
+    Chunk {
+        op: u64,
+        handle: u32,
+        offset: u64,
+    },
+    Completed {
+        op: u64,
+        handle: u32,
+        path: String,
+    },
+    /// Reports a failed read. With `link_lost` the app reconnects and retries,
+    /// and otherwise the camera refused the file and retrying will not help.
+    ChunkFailed {
+        op: u64,
+        handle: u32,
+        error: String,
+        link_lost: bool,
+    },
+    RetryDue {
+        token: u64,
+    },
+    NetworkTimeout {
+        token: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Timer {
+    Retry(u64),
+    NetworkTimeout(u64),
+}
+
+impl Timer {
+    pub fn into_msg(self) -> Msg {
+        match self {
+            Timer::Retry(token) => Msg::RetryDue { token },
+            Timer::NetworkTimeout(token) => Msg::NetworkTimeout { token },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    Open {
+        op: u64,
+        hosts: Vec<String>,
+    },
+    Close,
+    /// Lists the object handles only.
+    List {
+        op: u64,
+    },
+    /// Fetches file details for these handles.
+    Info {
+        op: u64,
+        handles: Vec<u32>,
+    },
+    Thumb {
+        op: u64,
+        handle: u32,
+    },
+    /// Reads the next chunk of `entry` and appends it to its partial file.
+    Read {
+        op: u64,
+        entry: Entry,
+    },
+    After {
+        delay: Duration,
+        timer: Timer,
+    },
+    /// Saves the list of files already in the gallery.
+    PersistSaved,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Active {
+    pub handle: u32,
+    pub offset: u64,
+    pub attempt: u32,
+}
+
+/// Everything the app knows. `handles` lists every file on the camera, newest
+/// first, though `entries` may not hold its details yet. `visible` is the
+/// inclusive range of positions on screen, and `last_failure` names the latest
+/// failed file and why, for the batch summary.
+#[derive(Debug, Clone, Default)]
+pub struct Model {
+    pub status: String,
+    pub progress: String,
+    pub want_online: bool,
+    pub network_ready: bool,
+    pub hosts: Vec<String>,
+    pub connected: bool,
+    pub camera_model: String,
+    pub handles: Vec<u32>,
+    pub entries: BTreeMap<u32, Entry>,
+    pub visible: (usize, usize),
+    pub items_version: u64,
+    pub version: u64,
+    pub saved: BTreeSet<String>,
+    pub edited: EditedIndex,
+    pub thumbs: BTreeSet<u32>,
+    pub thumb_failed: BTreeSet<u32>,
+    pub list_wanted: bool,
+    pub queue: VecDeque<u32>,
+    pub active: Option<Active>,
+    pub finished: Vec<Finished>,
+    pub ok: u32,
+    pub failed: u32,
+    pub last_failure: String,
+    pub batch_open: bool,
+    pub open_failures: u32,
+    pub inflight: Option<u64>,
+    pub next_op: u64,
+    pub waiting_retry: Option<u64>,
+    pub network_wait: Option<u64>,
+    pub next_token: u64,
+}
+
+impl Model {
+    pub fn new(saved: BTreeSet<String>) -> Model {
+        Model {
+            status: "尚未連線".into(),
+            saved,
+            visible: (0, 23),
+            ..Default::default()
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.active.is_some() || !self.queue.is_empty()
+    }
+
+    pub fn entry(&self, handle: u32) -> Option<&Entry> {
+        self.entries.get(&handle)
+    }
+
+    fn op(&mut self) -> u64 {
+        self.next_op += 1;
+        self.inflight = Some(self.next_op);
+        self.next_op
+    }
+
+    fn token(&mut self) -> u64 {
+        self.next_token += 1;
+        self.next_token
+    }
+
+    fn current(&self, op: u64) -> bool {
+        self.inflight == Some(op)
+    }
+
+    fn drop_link(&mut self, cmds: &mut Vec<Cmd>) {
+        if self.connected {
+            cmds.push(Cmd::Close);
+        }
+        self.connected = false;
+        self.inflight = None;
+    }
+
+    fn wait_for_network(&mut self, cmds: &mut Vec<Cmd>) {
+        let t = self.token();
+        self.network_wait = Some(t);
+        cmds.push(Cmd::After {
+            delay: NETWORK_DEADLINE,
+            timer: Timer::NetworkTimeout(t),
+        });
+    }
+
+    fn retry_later(&mut self, attempt: u32, cmds: &mut Vec<Cmd>) {
+        let t = self.token();
+        self.waiting_retry = Some(t);
+        let delay = (RETRY_COOLDOWN * attempt.max(1)).min(RETRY_LONGEST_COOLDOWN);
+        cmds.push(Cmd::After {
+            delay,
+            timer: Timer::Retry(t),
+        });
+    }
+
+    /// Returns the part of the list worth loading now, which is what is on
+    /// screen plus a margin.
+    pub fn window(&self) -> std::ops::Range<usize> {
+        let n = self.handles.len();
+        let (from, to) = self.visible;
+        let start = from.saturating_sub(PREFETCH_BEHIND).min(n);
+        let end = (to.max(from) + 1 + PREFETCH_AHEAD).min(n);
+        start..end.max(start)
+    }
+
+    /// Counts a failed download attempt and retries it later or gives up.
+    fn attempt_failed(&mut self, error: &str, cmds: &mut Vec<Cmd>) {
+        let Some(mut a) = self.active.take() else {
+            return;
+        };
+        a.attempt += 1;
+        let name = self
+            .entry(a.handle)
+            .map(|e| e.filename.clone())
+            .unwrap_or_default();
+        if a.attempt >= DOWNLOAD_ATTEMPTS {
+            self.failed += 1;
+            self.last_failure = format!("{name}：{error}");
+            self.status = format!("{name} 下載失敗：{error}");
+            self.items_version += 1;
+        } else {
+            self.status = format!(
+                "{error}，第 {} 次重新連線…（已下載的部分會保留）",
+                a.attempt
+            );
+            let attempt = a.attempt;
+            self.active = Some(a);
+            self.retry_later(attempt, cmds);
+        }
+    }
+
+    /// Reconnects after a failed list or detail request, and gives up after a
+    /// few tries.
+    fn browse_failed(&mut self, what: &str, error: &str, cmds: &mut Vec<Cmd>) {
+        self.drop_link(cmds);
+        self.open_failures += 1;
+        if self.open_failures >= OPEN_ATTEMPTS {
+            self.want_online = false;
+            self.list_wanted = false;
+            self.status = format!("{what}失敗：{error}");
+        } else {
+            self.status = format!("{what}時斷線，重試中…");
+            let n = self.open_failures;
+            self.retry_later(n, cmds);
+        }
+    }
+}
+
+/// One position in the list. `loaded` stays false until the file's details
+/// are read, and `edited` means a Lightcraft export of it is in the gallery.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemView<'a> {
+    pub handle: u32,
+    pub loaded: bool,
+    pub filename: &'a str,
+    pub size: u64,
+    pub size_known: bool,
+    pub capture_date: &'a str,
+    pub saved: bool,
+    pub edited: bool,
+    pub queued: bool,
+    pub thumb: bool,
+}
+
+/// What the app draws. `items` is present only when the list changed since
+/// the version the app already has.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View<'a> {
+    pub status: &'a str,
+    pub progress: &'a str,
+    pub connected: bool,
+    pub want_online: bool,
+    pub network_ready: bool,
+    pub busy: bool,
+    pub queued: usize,
+    pub ok: u32,
+    pub failed: u32,
+    pub total: usize,
+    pub loaded: usize,
+    pub edited_exports: usize,
+    pub version: u64,
+    pub items_version: u64,
+    pub items: Option<Vec<ItemView<'a>>>,
+    pub finished: &'a [Finished],
+}
+
+/// Turns "2026:12:25 10:10:10" and "20261225T101010" both into
+/// "20261225101010".
+pub fn date_key(date: &str) -> Option<String> {
+    let digits: String = date
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .take(14)
+        .collect();
+    (digits.len() == 14).then_some(digits)
+}
+
+/// Turns "DSC01234-Edit.jpg" and "DSC01234.ARW" both into "DSC01234".
+pub fn name_key(name: &str) -> Option<String> {
+    let key: String = name
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    (key.len() >= 4 && key.chars().any(|c| c.is_ascii_digit())).then_some(key)
+}
+
+pub fn update(m: &mut Model, msg: Msg) -> Vec<Cmd> {
+    let mut cmds = Vec::new();
+    m.version += 1;
+    match msg {
+        Msg::Ui(ui) => match ui {
+            UiMsg::Connect { hosts } => {
+                if !hosts.is_empty() {
+                    m.hosts = hosts;
+                }
+                m.want_online = true;
+                m.open_failures = 0;
+                m.list_wanted = true;
+                m.waiting_retry = None;
+                m.drop_link(&mut cmds);
+                if m.network_ready {
+                    m.status = "正在連線相機…".into();
+                } else {
+                    m.status = "等待相機 Wi-Fi…".into();
+                    m.wait_for_network(&mut cmds);
+                }
+            }
+            UiMsg::Disconnect => {
+                m.want_online = false;
+                m.list_wanted = false;
+                m.queue.clear();
+                m.active = None;
+                m.waiting_retry = None;
+                m.network_wait = None;
+                m.batch_open = false;
+                m.progress.clear();
+                m.drop_link(&mut cmds);
+                m.status = "已中斷連線".into();
+                m.items_version += 1;
+            }
+            UiMsg::Refresh => {
+                m.want_online = true;
+                m.list_wanted = true;
+                m.open_failures = 0;
+            }
+            UiMsg::Download { handles } => {
+                for h in handles {
+                    let Some(e) = m.entry(h) else { continue };
+                    let busy =
+                        m.queue.contains(&h) || m.active.as_ref().map(|a| a.handle) == Some(h);
+                    if !busy && !m.saved.contains(&e.key()) {
+                        m.queue.push_back(h);
+                    }
+                }
+                if !m.batch_open && m.busy() {
+                    m.batch_open = true;
+                    m.ok = 0;
+                    m.failed = 0;
+                    m.last_failure.clear();
+                }
+                m.want_online = true;
+                m.open_failures = 0;
+                m.items_version += 1;
+            }
+            UiMsg::Cancel => {
+                m.queue.clear();
+                m.active = None;
+                m.waiting_retry = None;
+                m.batch_open = false;
+                m.progress.clear();
+                m.status = "已取消下載（已下載的部分會保留）".into();
+                m.items_version += 1;
+            }
+            UiMsg::Network { ready, hosts } => {
+                if !hosts.is_empty() {
+                    m.hosts = hosts;
+                }
+                m.network_ready = ready;
+                if ready {
+                    m.network_wait = None;
+                } else {
+                    m.drop_link(&mut cmds);
+                    if m.want_online {
+                        m.status = "相機 Wi-Fi 斷線，等待重新連上…".into();
+                        m.wait_for_network(&mut cmds);
+                    }
+                }
+            }
+            UiMsg::Visible { from, to } => {
+                m.visible = (from, to.max(from));
+            }
+            UiMsg::Edited { photos } => {
+                m.edited = EditedIndex::new(&photos);
+                m.items_version += 1;
+            }
+            UiMsg::GallerySaved { key } => {
+                m.finished.retain(|f| f.key != key);
+                m.saved.insert(key);
+                m.items_version += 1;
+                cmds.push(Cmd::PersistSaved);
+            }
+            UiMsg::GalleryFailed { key, error } => {
+                m.finished.retain(|f| f.key != key);
+                m.ok = m.ok.saturating_sub(1);
+                m.failed += 1;
+                m.status = format!("存到相簿失敗：{error}");
+                m.items_version += 1;
+            }
+        },
+
+        Msg::Opened { op, host, model } => {
+            if !m.current(op) {
+                // The user disconnected meanwhile, so nobody wants this
+                // session.
+                cmds.push(Cmd::Close);
+            } else {
+                m.inflight = None;
+                m.connected = true;
+                m.open_failures = 0;
+                m.camera_model = model.clone();
+                m.hosts.retain(|h| h != &host);
+                m.hosts.insert(0, host);
+                m.status = format!("已連線：{model}");
+            }
+        }
+        Msg::OpenFailed { op, error } => {
+            if m.current(op) {
+                m.inflight = None;
+                m.connected = false;
+                if m.active.is_some() {
+                    m.attempt_failed(&error, &mut cmds);
+                } else {
+                    m.open_failures += 1;
+                    if m.open_failures >= OPEN_ATTEMPTS {
+                        m.want_online = false;
+                        m.status = format!("連不上相機：{error}");
+                    } else {
+                        m.status = "連線失敗，重試中…".into();
+                        let n = m.open_failures;
+                        m.retry_later(n, &mut cmds);
+                    }
+                }
+            }
+        }
+
+        Msg::Listed { op, handles } => {
+            if m.current(op) {
+                m.inflight = None;
+                m.list_wanted = false;
+                m.open_failures = 0;
+                let keep: BTreeSet<u32> = handles.iter().copied().collect();
+                m.entries.retain(|h, _| keep.contains(h));
+                m.thumbs.retain(|h| keep.contains(h));
+                m.thumb_failed.clear();
+                m.handles = handles;
+                m.items_version += 1;
+                m.progress.clear();
+                m.status = format!("共 {} 個檔案", m.handles.len());
+            }
+        }
+        Msg::ListFailed { op, error } => {
+            if m.current(op) {
+                m.browse_failed("讀取清單", &error, &mut cmds);
+            }
+        }
+
+        Msg::Infos {
+            op,
+            entries,
+            skipped,
+        } => {
+            for e in entries {
+                m.entries.insert(e.handle, e);
+            }
+            if !skipped.is_empty() {
+                let skip: BTreeSet<u32> = skipped.into_iter().collect();
+                m.handles.retain(|h| !skip.contains(h));
+            }
+            m.items_version += 1;
+            if m.current(op) {
+                m.inflight = None;
+                m.open_failures = 0;
+            }
+        }
+        Msg::InfoFailed { op, error } => {
+            if m.current(op) {
+                m.browse_failed("讀取檔案資訊", &error, &mut cmds);
+            }
+        }
+
+        Msg::ThumbLoaded { op, handle } => {
+            m.thumbs.insert(handle);
+            m.items_version += 1;
+            if m.current(op) {
+                m.inflight = None;
+            }
+        }
+        Msg::ThumbFailed {
+            op,
+            handle,
+            error: _,
+            link_lost,
+        } => {
+            m.thumb_failed.insert(handle);
+            if m.current(op) {
+                m.inflight = None;
+                if link_lost {
+                    m.drop_link(&mut cmds);
+                }
+            }
+        }
+
+        Msg::Chunk { op, handle, offset } => {
+            if m.current(op) {
+                m.inflight = None;
+                if let Some(a) = m.active.as_mut().filter(|a| a.handle == handle) {
+                    a.offset = offset;
+                }
+                if let Some(e) = m.entry(handle).cloned() {
+                    let left = m.queue.len();
+                    m.progress = if e.size_known && e.size > 0 {
+                        format!(
+                            "{} {}%（還有 {left} 個）",
+                            e.filename,
+                            offset * 100 / e.size
+                        )
+                    } else {
+                        format!("{} {} MB（還有 {left} 個）", e.filename, offset / 1_000_000)
+                    };
+                }
+            }
+        }
+        Msg::Completed { op, handle, path } => {
+            if m.current(op) {
+                m.inflight = None;
+            }
+            if let Some(e) = m.entry(handle).cloned() {
+                if !m.finished.iter().any(|f| f.key == e.key()) {
+                    m.finished.push(Finished {
+                        filename: e.filename.clone(),
+                        path,
+                        key: e.key(),
+                    });
+                }
+                m.ok += 1;
+            }
+            if m.active.as_ref().map(|a| a.handle) == Some(handle) {
+                m.active = None;
+            }
+            m.items_version += 1;
+        }
+        Msg::ChunkFailed {
+            op,
+            handle,
+            error,
+            link_lost,
+        } => {
+            if m.current(op) {
+                if link_lost {
+                    m.drop_link(&mut cmds);
+                    m.attempt_failed(&error, &mut cmds);
+                } else {
+                    m.inflight = None;
+                    m.active = None;
+                    m.failed += 1;
+                    let name = m
+                        .entry(handle)
+                        .map(|e| e.filename.clone())
+                        .unwrap_or_default();
+                    m.last_failure = format!("{name}：{error}");
+                    m.status = format!("{name} 下載失敗：{error}");
+                    m.items_version += 1;
+                }
+            }
+        }
+
+        Msg::RetryDue { token } => {
+            if m.waiting_retry == Some(token) {
+                m.waiting_retry = None;
+            }
+        }
+        Msg::NetworkTimeout { token } => {
+            if m.network_wait == Some(token) && !m.network_ready {
+                m.network_wait = None;
+                if m.active.is_some() {
+                    m.attempt_failed("等不到相機 Wi-Fi", &mut cmds);
+                    if m.active.is_some() && m.waiting_retry.is_some() {
+                        // Keep waiting for Wi-Fi during the next attempt too.
+                        m.wait_for_network(&mut cmds);
+                    }
+                } else if m.want_online {
+                    m.want_online = false;
+                    m.status = "等不到相機 Wi-Fi，請確認相機在「智慧型手機連線」畫面".into();
+                }
+            }
+        }
+    }
+    cmds.extend(schedule(m));
+    cmds
+}
+
+/// Picks the next camera command when none is running, in the order connect,
+/// list, downloads, details for the visible page and its thumbnails.
+pub fn schedule(m: &mut Model) -> Vec<Cmd> {
+    if m.inflight.is_some() || m.waiting_retry.is_some() {
+        return Vec::new();
+    }
+    if m.batch_open && m.active.is_none() && m.queue.is_empty() {
+        m.batch_open = false;
+        m.progress.clear();
+        m.status = if m.failed == 0 {
+            format!("下載完成：{} 個檔案", m.ok)
+        } else {
+            format!(
+                "下載結束：成功 {} 個，失敗 {} 個。{}",
+                m.ok, m.failed, m.last_failure
+            )
+        };
+        m.items_version += 1;
+    }
+    if !m.want_online {
+        return Vec::new();
+    }
+    if !m.connected {
+        if !m.network_ready {
+            return Vec::new();
+        }
+        let op = m.op();
+        if m.list_wanted || m.busy() {
+            m.status = "正在連線相機…".into();
+        }
+        return vec![Cmd::Open {
+            op,
+            hosts: m.hosts.clone(),
+        }];
+    }
+    if m.list_wanted {
+        let op = m.op();
+        m.status = "讀取檔案清單…".into();
+        return vec![Cmd::List { op }];
+    }
+    while m.active.is_none() {
+        let Some(h) = m.queue.pop_front() else { break };
+        if m.entry(h).is_some() {
+            m.active = Some(Active {
+                handle: h,
+                offset: 0,
+                attempt: 0,
+            });
+        }
+    }
+    if let Some(a) = m.active.clone() {
+        if let Some(entry) = m.entry(a.handle).cloned() {
+            let op = m.op();
+            return vec![Cmd::Read { op, entry }];
+        }
+        m.active = None;
+    }
+    let window = m.window();
+    let missing: Vec<u32> = m.handles[window.clone()]
+        .iter()
+        .copied()
+        .filter(|h| !m.entries.contains_key(h))
+        .take(INFO_BATCH)
+        .collect();
+    if !missing.is_empty() {
+        let op = m.op();
+        return vec![Cmd::Info {
+            op,
+            handles: missing,
+        }];
+    }
+    let next_thumb = m.handles[window]
+        .iter()
+        .copied()
+        .find(|h| !m.thumbs.contains(h) && !m.thumb_failed.contains(h));
+    if let Some(h) = next_thumb {
+        let op = m.op();
+        return vec![Cmd::Thumb { op, handle: h }];
+    }
+    Vec::new()
+}
+
+pub fn view(m: &Model, known_items_version: u64) -> View<'_> {
+    let queued = |h: u32| m.queue.contains(&h) || m.active.as_ref().map(|a| a.handle) == Some(h);
+    let items = (known_items_version != m.items_version).then(|| {
+        m.handles
+            .iter()
+            .map(|&h| match m.entries.get(&h) {
+                Some(e) => ItemView {
+                    handle: h,
+                    loaded: true,
+                    filename: &e.filename,
+                    size: e.size,
+                    size_known: e.size_known,
+                    capture_date: &e.capture_date,
+                    saved: m.saved.contains(&e.key()),
+                    edited: m.edited.matches(e, &m.camera_model),
+                    queued: queued(h),
+                    thumb: m.thumbs.contains(&h),
+                },
+                None => ItemView {
+                    handle: h,
+                    loaded: false,
+                    filename: "",
+                    size: 0,
+                    size_known: false,
+                    capture_date: "",
+                    saved: false,
+                    edited: false,
+                    queued: false,
+                    thumb: false,
+                },
+            })
+            .collect()
+    });
+    View {
+        status: &m.status,
+        progress: &m.progress,
+        connected: m.connected,
+        want_online: m.want_online,
+        network_ready: m.network_ready,
+        busy: m.busy(),
+        queued: m.queue.len(),
+        ok: m.ok,
+        failed: m.failed,
+        total: m.handles.len(),
+        loaded: m.entries.len(),
+        edited_exports: m.edited.count,
+        version: m.version,
+        items_version: m.items_version,
+        items,
+        finished: &m.finished,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(h: u32, name: &str) -> Entry {
+        Entry {
+            handle: h,
+            filename: name.into(),
+            size: 10,
+            size_known: true,
+            capture_date: String::new(),
+        }
+    }
+
+    fn open_op(cmds: &[Cmd]) -> u64 {
+        cmds.iter()
+            .find_map(|c| {
+                if let Cmd::Open { op, .. } = c {
+                    Some(*op)
+                } else {
+                    None
+                }
+            })
+            .expect("the update must open the camera")
+    }
+
+    /// Builds a model that is connected, has listed handles 34 and 33 with
+    /// their details, and has the first thumbnail in flight.
+    fn connected_model() -> Model {
+        let mut m = Model::new(BTreeSet::new());
+        update(
+            &mut m,
+            Msg::Ui(UiMsg::Network {
+                ready: true,
+                hosts: vec!["10.0.0.1".into()],
+            }),
+        );
+        let c = update(&mut m, Msg::Ui(UiMsg::Connect { hosts: vec![] }));
+        let op = open_op(&c);
+        let c = update(
+            &mut m,
+            Msg::Opened {
+                op,
+                host: "10.0.0.1".into(),
+                model: "ZV-E10".into(),
+            },
+        );
+        let Cmd::List { op } = c[0] else {
+            panic!("expected List, got {c:?}")
+        };
+        let c = update(
+            &mut m,
+            Msg::Listed {
+                op,
+                handles: vec![34, 33],
+            },
+        );
+        let Cmd::Info { op, ref handles } = c[0] else {
+            panic!("expected Info, got {c:?}")
+        };
+        assert_eq!(handles, &vec![34, 33]);
+        let c = update(
+            &mut m,
+            Msg::Infos {
+                op,
+                entries: vec![entry(34, "B.ARW"), entry(33, "A.JPG")],
+                skipped: vec![],
+            },
+        );
+        assert!(matches!(c[0], Cmd::Thumb { handle: 34, .. }), "{c:?}");
+        m
+    }
+
+    /// Finishes whatever thumbnail is in flight and stops loading more.
+    fn settle(m: &mut Model) {
+        m.thumb_failed.extend(m.handles.iter().copied());
+        if let Some(op) = m.inflight {
+            update(m, Msg::ThumbLoaded { op, handle: 34 });
+        }
+    }
+
+    #[test]
+    fn camera_opened_only_after_wifi_ready() {
+        let mut m = Model::new(BTreeSet::new());
+        let c = update(
+            &mut m,
+            Msg::Ui(UiMsg::Connect {
+                hosts: vec!["10.0.0.1".into()],
+            }),
+        );
+        assert!(c.iter().all(|c| !matches!(c, Cmd::Open { .. })));
+        assert!(c.iter().any(|c| matches!(
+            c,
+            Cmd::After {
+                timer: Timer::NetworkTimeout(_),
+                ..
+            }
+        )));
+        let c = update(
+            &mut m,
+            Msg::Ui(UiMsg::Network {
+                ready: true,
+                hosts: vec![],
+            }),
+        );
+        assert_eq!(
+            c,
+            vec![Cmd::Open {
+                op: 1,
+                hosts: vec!["10.0.0.1".into()]
+            }]
+        );
+    }
+
+    #[test]
+    fn details_loaded_only_for_visible_page() {
+        let mut m = Model::new(BTreeSet::new());
+        m.network_ready = true;
+        m.want_online = true;
+        m.connected = true;
+        let c = update(&mut m, Msg::Ui(UiMsg::Refresh));
+        let Cmd::List { op } = c[0] else {
+            panic!("{c:?}")
+        };
+        let handles: Vec<u32> = (1..=500).rev().collect();
+        let c = update(&mut m, Msg::Listed { op, handles });
+        let Cmd::Info { op, ref handles } = c[0] else {
+            panic!("{c:?}")
+        };
+        assert_eq!(handles.len(), INFO_BATCH);
+        assert_eq!(handles[0], 500, "newest first");
+        // After a scroll far down, the next batch comes from there and not from
+        // the top.
+        update(&mut m, Msg::Ui(UiMsg::Visible { from: 300, to: 320 }));
+        let entries: Vec<Entry> = c_handles(&c).iter().map(|&h| entry(h, "X.JPG")).collect();
+        let c = update(
+            &mut m,
+            Msg::Infos {
+                op,
+                entries,
+                skipped: vec![],
+            },
+        );
+        let Cmd::Info { handles, .. } = &c[0] else {
+            panic!("{c:?}")
+        };
+        assert!(
+            handles
+                .iter()
+                .all(|&h| (500 - 345..=500 - 294).contains(&h)),
+            "{handles:?}"
+        );
+        assert!(m.entries.len() < 30, "only a page is loaded");
+    }
+
+    fn c_handles(c: &[Cmd]) -> Vec<u32> {
+        match &c[0] {
+            Cmd::Info { handles, .. } => handles.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn folders_dropped_from_list() {
+        let mut m = connected_model();
+        settle(&mut m);
+        m.list_wanted = true;
+        let c = schedule(&mut m);
+        let Cmd::List { op } = c[0] else {
+            panic!("{c:?}")
+        };
+        let c = update(
+            &mut m,
+            Msg::Listed {
+                op,
+                handles: vec![40, 34, 33],
+            },
+        );
+        let Cmd::Info { op, ref handles } = c[0] else {
+            panic!("{c:?}")
+        };
+        assert_eq!(handles, &vec![40]);
+        update(
+            &mut m,
+            Msg::Infos {
+                op,
+                entries: vec![],
+                skipped: vec![40],
+            },
+        );
+        assert_eq!(m.handles, vec![34, 33]);
+    }
+
+    #[test]
+    fn downloads_scheduled_before_thumbnails() {
+        let mut m = connected_model();
+        // A thumbnail is in flight, so the download waits for it and then goes
+        // first.
+        let c = update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        assert!(c.is_empty());
+        let thumb_op = m.inflight.unwrap();
+        let c = update(
+            &mut m,
+            Msg::ThumbLoaded {
+                op: thumb_op,
+                handle: 34,
+            },
+        );
+        assert!(matches!(&c[0], Cmd::Read { entry, .. } if entry.handle == 33));
+    }
+
+    #[test]
+    fn download_resumed_after_link_dropped() {
+        let mut m = connected_model();
+        settle(&mut m);
+        update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        let op = m.inflight.unwrap();
+        let c = update(
+            &mut m,
+            Msg::ChunkFailed {
+                op,
+                handle: 33,
+                error: "reset".into(),
+                link_lost: true,
+            },
+        );
+        assert!(c.contains(&Cmd::Close));
+        let Some(Cmd::After {
+            timer: Timer::Retry(token),
+            ..
+        }) = c.iter().find(|c| matches!(c, Cmd::After { .. })).cloned()
+        else {
+            panic!("expected retry timer: {c:?}")
+        };
+        assert_eq!(m.active.as_ref().unwrap().attempt, 1);
+        // When the timer fires, it reconnects, then reads again.
+        let c = update(&mut m, Msg::RetryDue { token });
+        let op = open_op(&c);
+        let c = update(
+            &mut m,
+            Msg::Opened {
+                op,
+                host: "10.0.0.1".into(),
+                model: "ZV-E10".into(),
+            },
+        );
+        assert!(matches!(&c[0], Cmd::Read { entry, .. } if entry.handle == 33));
+        let op = m.inflight.unwrap();
+        let c = update(
+            &mut m,
+            Msg::Completed {
+                op,
+                handle: 33,
+                path: "/tmp/a".into(),
+            },
+        );
+        assert_eq!(m.finished.len(), 1);
+        assert!(m.status.starts_with("下載完成"), "{}", m.status);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn download_failed_without_retry_when_refused() {
+        let mut m = connected_model();
+        settle(&mut m);
+        update(
+            &mut m,
+            Msg::Ui(UiMsg::Download {
+                handles: vec![33, 34],
+            }),
+        );
+        let op = m.inflight.unwrap();
+        let c = update(
+            &mut m,
+            Msg::ChunkFailed {
+                op,
+                handle: 33,
+                error: "相機拒絕傳送".into(),
+                link_lost: false,
+            },
+        );
+        assert!(!c.contains(&Cmd::Close), "the link is fine: {c:?}");
+        assert!(
+            matches!(&c[0], Cmd::Read { entry, .. } if entry.handle == 34),
+            "next file starts: {c:?}"
+        );
+        let op = m.inflight.unwrap();
+        update(
+            &mut m,
+            Msg::Completed {
+                op,
+                handle: 34,
+                path: "/tmp/b".into(),
+            },
+        );
+        assert!(
+            m.status.contains("成功 1 個，失敗 1 個") && m.status.contains("A.JPG：相機拒絕傳送"),
+            "{}",
+            m.status
+        );
+    }
+
+    #[test]
+    fn download_failed_after_all_attempts() {
+        let mut m = connected_model();
+        settle(&mut m);
+        update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        for _ in 0..DOWNLOAD_ATTEMPTS {
+            let op = m.inflight.expect("an operation must be in flight");
+            let c = update(
+                &mut m,
+                Msg::ChunkFailed {
+                    op,
+                    handle: 33,
+                    error: "reset".into(),
+                    link_lost: true,
+                },
+            );
+            if let Some(Cmd::After {
+                timer: Timer::Retry(token),
+                ..
+            }) = c.iter().find(|c| matches!(c, Cmd::After { .. })).cloned()
+            {
+                let c = update(&mut m, Msg::RetryDue { token });
+                let op = open_op(&c);
+                update(
+                    &mut m,
+                    Msg::Opened {
+                        op,
+                        host: "10.0.0.1".into(),
+                        model: "ZV-E10".into(),
+                    },
+                );
+            }
+        }
+        assert_eq!(m.failed, 1);
+        assert!(m.active.is_none());
+        assert!(m.status.contains("失敗"), "{}", m.status);
+    }
+
+    #[test]
+    fn results_ignored_after_disconnect() {
+        let mut m = connected_model();
+        let op = m.inflight.unwrap();
+        update(&mut m, Msg::Ui(UiMsg::Disconnect));
+        let c = update(
+            &mut m,
+            Msg::ThumbFailed {
+                op,
+                handle: 34,
+                error: "x".into(),
+                link_lost: true,
+            },
+        );
+        assert!(c.is_empty());
+        assert!(!m.want_online);
+        // A late Opened for a session nobody wants gets closed.
+        let c = update(
+            &mut m,
+            Msg::Opened {
+                op: 99,
+                host: "h".into(),
+                model: "m".into(),
+            },
+        );
+        assert_eq!(c, vec![Cmd::Close]);
+    }
+
+    #[test]
+    fn saved_files_not_queued_again() {
+        let mut m = connected_model();
+        update(
+            &mut m,
+            Msg::Ui(UiMsg::GallerySaved {
+                key: entry(33, "A.JPG").key(),
+            }),
+        );
+        update(&mut m, Msg::Ui(UiMsg::Download { handles: vec![33] }));
+        assert!(m.queue.is_empty() && m.active.is_none());
+    }
+
+    #[test]
+    fn view_listed_with_unloaded_positions() {
+        let mut m = connected_model();
+        m.handles.push(5);
+        let v = view(&m, 0);
+        let items = v.items.unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].loaded && !items[2].loaded);
+        assert_eq!(v.total, 3);
+    }
+
+    #[test]
+    fn photos_marked_edited_when_lightcraft_export_matches() {
+        let mut m = connected_model();
+        let mut a = entry(33, "DSC00033.ARW");
+        a.capture_date = "20261225T101010".into();
+        let mut b = entry(34, "DSC00034.JPG");
+        b.capture_date = "20261225T101011".into();
+        m.entries.insert(33, a);
+        m.entries.insert(34, b);
+        let msg: UiMsg = serde_json::from_str(
+            r#"{"type":"edited","photos":[{"date":"2026:12:25 10:10:10","model":"ZV-E10","name":"IMG_1.jpg"},
+                {"date":"2026:12:25 10:10:11","model":"ILCE-7M4","name":"x.jpg"}]}"#,
+        )
+        .unwrap();
+        update(&mut m, Msg::Ui(msg));
+        let v = view(&m, 0);
+        let items = v.items.unwrap();
+        let by = |h: u32| items.iter().find(|i| i.handle == h).unwrap().edited;
+        assert!(by(33), "same time, same camera");
+        assert!(!by(34), "same time, other camera");
+        // An export with no capture time matches by file name.
+        update(
+            &mut m,
+            Msg::Ui(UiMsg::Edited {
+                photos: vec![EditedPhoto {
+                    name: "DSC00034-Edit.jpg".into(),
+                    ..Default::default()
+                }],
+            }),
+        );
+        let items = view(&m, 0).items.unwrap();
+        assert!(items.iter().find(|i| i.handle == 34).unwrap().edited);
+        assert!(!items.iter().find(|i| i.handle == 33).unwrap().edited);
+    }
+
+    #[test]
+    fn ui_messages_parsed_from_json() {
+        let m: UiMsg = serde_json::from_str(r#"{"type":"download","handles":[1,2]}"#).unwrap();
+        assert_eq!(
+            m,
+            UiMsg::Download {
+                handles: vec![1, 2]
+            }
+        );
+        let m: UiMsg = serde_json::from_str(r#"{"type":"visible","from":3,"to":20}"#).unwrap();
+        assert_eq!(m, UiMsg::Visible { from: 3, to: 20 });
+    }
+}
