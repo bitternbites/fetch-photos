@@ -10,14 +10,38 @@ val appVersion: String = Regex("""(?m)^version\s*=\s*"([^"]+)"""")
     .find(rootProject.file("../rust/fetch-photos/Cargo.toml").readText())
     ?.groupValues?.get(1)
     ?: error("no version in Cargo.toml")
-val appVersionCode: Int = run {
-    val m = Regex("""^(\d+)\.(\d+)\.(\d+)(-.+)?$""").matchEntire(appVersion)
-        ?: error("version $appVersion is not SemVer")
-    val (major, minor, patch) = m.destructured
-    require(minor.toInt() < 1000 && patch.toInt() < 1000) { "minor and patch must be below 1000" }
-    // The 10,000 keeps 0.1.0 above the 0.2.0 to 0.6.0 test builds that were already installed.
-    10_000 + major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+// versionCode is X * 1,000,000 + Y * 10,000 + Z * 100 + N. A release candidate
+// X.Y.Z-rc.N uses its number N (1 to 98) and the release itself uses 99, so the
+// release sorts after all of its candidates and installs over any of them.
+fun versionCodeOf(version: String): Int {
+    val m = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$""").matchEntire(version)
+        ?: error("version $version is not X.Y.Z or X.Y.Z-rc.N")
+    val (major, minor, patch, rc) = m.destructured
+    val n = if (rc.isEmpty()) 99 else rc.toInt().also {
+        require(it in 1..98) { "release candidate number must be 1 to 98" }
+    }
+    require(major.toInt() <= 2_000) { "major version must be at most 2000" }
+    require(minor.toInt() <= 99 && patch.toInt() <= 99) { "minor and patch must be at most 99" }
+    return major.toInt() * 1_000_000 + minor.toInt() * 10_000 + patch.toInt() * 100 + n
 }
+
+// These examples run on every build, so a change to the scheme cannot slip by.
+mapOf(
+    "0.1.0" to 10_099,
+    "0.2.0-rc.1" to 20_001,
+    "0.2.0-rc.2" to 20_002,
+    "0.2.0" to 20_099,
+    "0.2.1" to 20_199,
+    "1.0.0" to 1_000_099,
+).forEach { (version, code) ->
+    check(versionCodeOf(version) == code) { "versionCode of $version is not $code" }
+}
+check(versionCodeOf("0.2.0") > 11_000) { "0.2.0 must install over the published 0.1.0 (11,000)" }
+for (bad in listOf("0.2.0-rc.0", "0.2.0-rc.99", "0.2.0-beta.1", "0.100.0", "0.2")) {
+    check(runCatching { versionCodeOf(bad) }.isFailure) { "$bad must be rejected" }
+}
+
+val appVersionCode: Int = versionCodeOf(appVersion)
 
 val keystorePath: String? = System.getenv("FETCH_PHOTOS_KEYSTORE")
 

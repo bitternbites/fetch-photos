@@ -107,10 +107,14 @@ Versions follow [SemVer](https://semver.org/). The only source is `version` in `
 
 | Output | Value |
 | --- | --- |
-| Android `versionName` | `X.Y.Z` |
-| Android `versionCode` | `10,000 + X × 1,000,000 + Y × 1,000 + Z` (the 10,000 keeps 0.1.0 above earlier test builds) |
-| Release tag | `vX.Y.Z` |
-| APK | `fetch-photos-vX.Y.Z.apk` |
+| Android `versionName` | `X.Y.Z` or `X.Y.Z-rc.N` |
+| Android `versionCode` | `X × 1,000,000 + Y × 10,000 + Z × 100 + N`, where `N` is the release candidate number (1 to 98) and 99 for the release itself |
+| Release tag | `vX.Y.Z` or `vX.Y.Z-rc.N` |
+| APK | `fetch-photos-vX.Y.Z.apk` or `fetch-photos-vX.Y.Z-rc.N.apk` |
+
+For example, 0.2.0-rc.1 is 20,001, 0.2.0-rc.2 is 20,002 and 0.2.0 is 20,099, so a release installs over any of its release candidates. Minor and patch go up to 99. A release candidate is published as a GitHub pre-release.
+
+The published 0.1.0 APK has versionCode 11,000 from an earlier scheme, and 0.2.0 (20,099) is the first version above it. Builds of 0.1.0 made since then have 10,099 and do not install over it.
 
 Every push builds and tests the APK and keeps it as a workflow artifact. A release is published only by running the workflow by hand with **publish** set, and only if that version's tag does not exist yet; its notes come from the matching section of `CHANGELOG.md`.
 
